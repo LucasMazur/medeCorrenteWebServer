@@ -347,6 +347,26 @@ void serviceWifi() {
     if (!otaStarted) {
       ArduinoOTA.setHostname("medidor-corrente");
       ArduinoOTA.setPassword(OTA_PASSWORD);
+      ArduinoOTA.onStart([]() {
+        tft.fillScreen(COLOR_BG);
+        centeredText("ATUALIZANDO", 100, 2, COLOR_YELLOW);
+        centeredText("NAO DESLIGUE", 132, 1, COLOR_WHITE);
+      });
+      ArduinoOTA.onEnd([]() {
+        tft.fillScreen(COLOR_BG);
+        centeredText("ATUALIZACAO", 100, 2, COLOR_GREEN);
+        centeredText("CONCLUIDA", 128, 2, COLOR_GREEN);
+      });
+      ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        uint8_t percent = total ? (progress * 100U) / total : 0;
+        tft.fillRect(40, 160, 160, 12, COLOR_DARK);
+        tft.fillRect(40, 160, (uint16_t)(160U * percent / 100U), 12, COLOR_CYAN);
+      });
+      ArduinoOTA.onError([](ota_error_t error) {
+        (void)error;
+        tft.fillScreen(COLOR_BG);
+        centeredText("FALHA NA OTA", 110, 2, COLOR_RED);
+      });
       ArduinoOTA.begin();
       otaStarted = true;
     }
