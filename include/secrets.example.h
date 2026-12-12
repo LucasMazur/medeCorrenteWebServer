@@ -1,6 +1,8 @@
-# Modelo de configuração local.
-# Copie este arquivo para secrets.h e preencha com os dados da sua rede.
 #pragma once
 
-const char* ssid = "NOME_DA_REDE_WIFI";
-const char* password = "SENHA_DA_REDE_WIFI";
+// As credenciais Wi-Fi agora sao configuradas pelo menu do display
+// e armazenadas na EEPROM. Nao e necessario preencher SSID/senha aqui.
+
+// Para habilitar atualizacao OTA, descomente e defina uma senha forte.
+// Sem OTA_PASSWORD, a funcionalidade OTA permanece desabilitada.
+// #define OTA_PASSWORD "TROQUE_POR_UMA_SENHA_FORTE"
