@@ -1,6 +1,7 @@
 #include <ESP8266WiFi.h>
 #include <LittleFS.h>
 #include <time.h>
+#include "secrets.h"  // Credenciais locais; arquivo ignorado pelo Git
 
 // ============================================================================
 //      PROTÓTIPOS DAS FUNÇÕES  (necessário para evitar erro de "undeclared")
@@ -13,8 +14,7 @@ void enviarHistorico(WiFiClient &client);
 // ============================================================================
 //      CONFIG WIFI
 // ============================================================================
-const char* ssid = "Wlan_Alumbra";
-const char* password = "Senha@147";
+// ssid e password são definidos em include/secrets.h
 WiFiServer server(80);
 
 // Valores persistentes ao vivo
