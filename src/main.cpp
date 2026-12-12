@@ -26,13 +26,13 @@
 // Pinos NodeMCU. UART RX (GPIO3) permanece reservado para o Arduino.
 constexpr uint8_t TFT_CS = D2;
 constexpr uint8_t TFT_DC = D0;
-constexpr uint8_t TFT_RST = D4;
+// RST do display deve ficar ligado a 3V3; o driver usa reset por software.
 constexpr uint8_t TOUCH_DOWN = D1;
 constexpr uint8_t TOUCH_CONFIRM = D6;
 constexpr uint8_t TOUCH_ACTIVE_LEVEL = HIGH;
 constexpr uint16_t TOUCH_DEBOUNCE_MS = 35;
 
-Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
+Adafruit_GC9A01A tft(TFT_CS, TFT_DC, -1);
 
 // Cores RGB565
 constexpr uint16_t COLOR_BG = GC9A01A_BLACK;
@@ -586,8 +586,6 @@ void handleShortPress(uint8_t button) {
     case Screen::MENU:
       if (menuSelection == 0) {
         beginWifiScan();
-        currentScreen = Screen::WIFI_LIST;
-        screenNeedsDraw = true;
       } else if (menuSelection == 1) {
         currentScreen = Screen::WIFI_STATUS;
         screenNeedsDraw = true;
