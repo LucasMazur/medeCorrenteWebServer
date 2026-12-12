@@ -1,8 +1,7 @@
 #pragma once
 
-// As credenciais Wi-Fi agora sao configuradas pelo menu do display
-// e armazenadas na EEPROM. Nao e necessario preencher SSID/senha aqui.
-
-// Para habilitar atualizacao OTA, descomente e defina uma senha forte.
-// Sem OTA_PASSWORD, a funcionalidade OTA permanece desabilitada.
-// #define OTA_PASSWORD "TROQUE_POR_UMA_SENHA_FORTE"
+// O Wi-Fi e configurado pelo menu do display e armazenado na EEPROM.
+// Para habilitar OTA, defina uma senha forte e descomente a linha abaixo.
+// Use a mesma senha no terminal pela variavel PIO_OTA_PASSWORD.
+// Nunca envie seu secrets.h real ao GitHub.
+#define OTA_PASSWORD "ALTERE_PARA_UMA_SENHA_FORTE"
