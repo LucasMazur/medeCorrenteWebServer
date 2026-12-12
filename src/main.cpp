@@ -113,6 +113,7 @@ TouchState touchButtons[2] = {
 };
 
 bool otaStarted = false;
+bool timeConfigured = false;
 
 // ---------------------------------------------------------------------------
 // Persistencia dos dados de medicao
@@ -289,6 +290,11 @@ void beginWifiScan() {
 }
 
 void serviceWifi() {
+  if (WiFi.status() == WL_CONNECTED && !timeConfigured) {
+    configTime(-3 * 3600, 0, "pool.ntp.org");
+    timeConfigured = true;
+  }
+
   if (scanRunning) {
     int result = WiFi.scanComplete();
     if (result >= 0) {
@@ -326,7 +332,6 @@ void serviceWifi() {
       wifiConnectPending = false;
       lastWifiMessage = "CONECTADO";
       saveWifiCredentials();
-      configTime(-3 * 3600, 0, "pool.ntp.org");
       currentScreen = Screen::WIFI_STATUS;
       screenNeedsDraw = true;
     } else if (millis() - wifiConnectStarted > 18000UL) {
