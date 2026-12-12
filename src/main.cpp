@@ -115,6 +115,8 @@ TouchState touchButtons[2] = {
 bool otaStarted = false;
 bool timeConfigured = false;
 
+void centeredText(const String& text, int16_t y, uint8_t size, uint16_t color);
+
 // ---------------------------------------------------------------------------
 // Persistencia dos dados de medicao
 // ---------------------------------------------------------------------------
