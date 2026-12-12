@@ -93,7 +93,7 @@ constexpr uint8_t KEY_ITEM_COUNT = KEYBOARD_CHAR_COUNT + 3;
 uint8_t keyboardSelection = 0;
 
 enum class Screen : uint8_t {
-  HOME, MENU, WIFI_LIST, WIFI_PASSWORD, WIFI_CONNECTING, WIFI_STATUS
+  HOME, MENU, WIFI_SCANNING, WIFI_LIST, WIFI_PASSWORD, WIFI_CONNECTING, WIFI_STATUS
 };
 Screen currentScreen = Screen::HOME;
 uint8_t menuSelection = 0;
@@ -278,6 +278,8 @@ void beginWifiScan() {
   WiFi.mode(WIFI_STA);
   networkCount = 0;
   scanRunning = true;
+  currentScreen = Screen::WIFI_SCANNING;
+  screenNeedsDraw = true;
   int result = WiFi.scanNetworks(true, true);
   if (result == WIFI_SCAN_FAILED) {
     scanRunning = false;
@@ -447,6 +449,14 @@ void drawMenu() {
   drawFooter("BAIXO: AVANCAR  OK: ENTRAR");
 }
 
+void drawWifiScanning() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("WI-FI");
+  centeredText("PROCURANDO REDES", 91, 1, COLOR_WHITE);
+  centeredText("AGUARDE...", 119, 2, COLOR_YELLOW);
+  drawFooter("BUSCANDO SINAIS");
+}
+
 void drawWifiList() {
   tft.fillScreen(COLOR_BG);
   drawHeader("REDES WI-FI");
@@ -513,6 +523,7 @@ void drawCurrentScreen() {
   switch (currentScreen) {
     case Screen::HOME: drawHome(); break;
     case Screen::MENU: drawMenu(); break;
+    case Screen::WIFI_SCANNING: drawWifiScanning(); break;
     case Screen::WIFI_LIST: drawWifiList(); break;
     case Screen::WIFI_PASSWORD: drawPassword(); break;
     case Screen::WIFI_CONNECTING: drawConnecting(); break;
