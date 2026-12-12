@@ -419,11 +419,8 @@ void drawHome() {
   if (screenNeedsDraw) drawHomeStatic();
   for (uint8_t i = 0; i < 5; i++) drawChannelRow(i);
 
-  tft.fillRect(70, 190, 100, 12, COLOR_BG);
-  tft.setTextSize(1);
-  tft.setTextColor(WiFi.status() == WL_CONNECTED ? COLOR_GREEN : COLOR_GREY, COLOR_BG);
-  tft.setCursor(75, 192);
-  tft.print(WiFi.status() == WL_CONNECTED ? "WI-FI OK" : "WI-FI OFF");
+  // Indicador de Wi-Fi no cabecalho; evita sobrepor a quinta linha de medicao.
+  tft.fillCircle(196, 27, 4, WiFi.status() == WL_CONNECTED ? COLOR_GREEN : COLOR_GREY);
 }
 
 void drawListItem(uint8_t index, uint8_t selected, int16_t y, const String& label) {
