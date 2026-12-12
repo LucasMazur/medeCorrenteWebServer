@@ -1,267 +1,754 @@
+#include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <LittleFS.h>
+#include <EEPROM.h>
+#include <SPI.h>
 #include <time.h>
-#include "secrets.h"  // Credenciais locais; arquivo ignorado pelo Git
+#include <Adafruit_GFX.h>
+#include <Adafruit_GC9A01A.h>
+
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#endif
+#if defined(OTA_PASSWORD)
+  #include <ArduinoOTA.h>
+  #define ENABLE_OTA 1
+#else
+  #define ENABLE_OTA 0
+#endif
 
 // ============================================================================
-//      PROTÓTIPOS DAS FUNÇÕES  (necessário para evitar erro de "undeclared")
+// MEDIDOR DE CORRENTE - NodeMCU ESP8266 + GC9A01 240x240
+// Arduino -> UART 115200 -> NodeMCU -> display
+// Sem servidor Web. Wi-Fi reservado para configuracao e futura integracao JSON.
 // ============================================================================
-void salvarPersistentes();
-void carregarPersistentes();
-void registraHistorico();
-void enviarHistorico(WiFiClient &client);
 
-// ============================================================================
-//      CONFIG WIFI
-// ============================================================================
-// ssid e password são definidos em include/secrets.h
-WiFiServer server(80);
+// Pinos NodeMCU. UART RX (GPIO3) permanece reservado para o Arduino.
+constexpr uint8_t TFT_CS = D2;
+constexpr uint8_t TFT_DC = D0;
+// RST do display deve ficar ligado a 3V3; o driver usa reset por software.
+constexpr uint8_t TOUCH_DOWN = D1;
+constexpr uint8_t TOUCH_CONFIRM = D6;
+constexpr uint8_t TOUCH_ACTIVE_LEVEL = HIGH;
+constexpr uint16_t TOUCH_DEBOUNCE_MS = 35;
 
-// Valores persistentes ao vivo
-int cont1A = 0, cont2A = 0, cont1B = 0, cont2B = 0, cont3B = 0;
-float corr1A = 0, corr2A = 0, corr1B = 0, corr2B = 0, corr3B = 0;
+Adafruit_GC9A01A tft(TFT_CS, TFT_DC, -1);
 
-// Controle de timeout
-unsigned long ultimaAtualizacao = 0;
-const unsigned long timeout = 20UL * 60UL * 1000UL;
+// Cores RGB565
+constexpr uint16_t COLOR_BG = GC9A01A_BLACK;
+constexpr uint16_t COLOR_WHITE = GC9A01A_WHITE;
+constexpr uint16_t COLOR_CYAN = GC9A01A_CYAN;
+constexpr uint16_t COLOR_GREEN = GC9A01A_GREEN;
+constexpr uint16_t COLOR_YELLOW = GC9A01A_YELLOW;
+constexpr uint16_t COLOR_RED = GC9A01A_RED;
+constexpr uint16_t COLOR_GREY = 0x8410;
+constexpr uint16_t COLOR_DARK = 0x2104;
 
-// Tempo do teste
-unsigned long tempoInicioTeste = 0;
-bool testeIniciado = false;
+// Dados recebidos do Arduino: deltas 1A,2A,1B,2B,3B e correntes 1A,2A,1B,2B,3B.
+const char* const CHANNEL_NAMES[5] = {"1A", "2A", "1B", "2B", "3B"};
+uint32_t cycleCount[5] = {0, 0, 0, 0, 0};
+float currentA[5] = {0, 0, 0, 0, 0};
 
-// NTP
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = -3 * 3600;
-const int daylightOffset_sec = 0;
+char serialLine[112];
+uint8_t serialLength = 0;
+bool serialOverflow = false;
 
+unsigned long lastDataMs = 0;
+unsigned long lastPersistMs = 0;
+unsigned long lastDisplayMs = 0;
+bool testActive = false;
+const unsigned long TEST_TIMEOUT_MS = 20UL * 60UL * 1000UL;
+const unsigned long PERSIST_INTERVAL_MS = 30000UL;
 
-// ============================================================================
-//      SETUP
-// ============================================================================
-void setup() {
-  Serial.begin(115200);
+// Wi-Fi persistido em EEPROM
+constexpr size_t EEPROM_SIZE = 128;
+constexpr uint32_t CREDENTIAL_MAGIC = 0x4D5A5731; // MZW1
+struct WifiCredentials {
+  uint32_t magic;
+  char ssid[33];
+  char password[65];
+};
+WifiCredentials credentials = {};
+String selectedSsid;
+String enteredPassword;
+String lastWifiMessage = "NAO CONFIGURADO";
 
-  WiFi.begin(ssid, password);
-  Serial.print("Conectando");
-  while (WiFi.status() != WL_CONNECTED) { delay(400); Serial.print("."); }
-  Serial.println("\nWiFi OK → IP: " + WiFi.localIP().toString());
+constexpr uint8_t MAX_NETWORKS = 15;
+char networkNames[MAX_NETWORKS][33];
+int16_t networkRssi[MAX_NETWORKS];
+uint8_t networkCount = 0;
+int16_t networkSelection = 0;
+bool scanRunning = false;
+bool wifiConnectPending = false;
+unsigned long wifiConnectStarted = 0;
 
-  server.begin();
-  LittleFS.begin();
+const char* const KEYBOARD_ITEMS =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+  " !@#$%&*()-_=+.,:;?";
+constexpr uint8_t KEYBOARD_CHAR_COUNT = sizeof("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 !@#$%&*()-_=+.,:;?") - 1;
+constexpr uint8_t KEY_ACTION_DELETE = KEYBOARD_CHAR_COUNT;
+constexpr uint8_t KEY_ACTION_CONNECT = KEYBOARD_CHAR_COUNT + 1;
+constexpr uint8_t KEY_ACTION_BACK = KEYBOARD_CHAR_COUNT + 2;
+constexpr uint8_t KEY_ITEM_COUNT = KEYBOARD_CHAR_COUNT + 3;
+uint8_t keyboardSelection = 0;
 
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+enum class Screen : uint8_t {
+  HOME, MENU, WIFI_SCANNING, WIFI_LIST, WIFI_PASSWORD, WIFI_CONNECTING, WIFI_STATUS
+};
+Screen currentScreen = Screen::HOME;
+uint8_t menuSelection = 0;
+bool screenNeedsDraw = true;
 
-  carregarPersistentes();
-}
+struct TouchState {
+  uint8_t pin;
+  bool raw;
+  bool stable;
+  unsigned long rawChangedAt;
+  unsigned long pressedAt;
+  bool longHandled;
+};
+TouchState touchButtons[2] = {
+  {TOUCH_DOWN, false, false, 0, 0, false},
+  {TOUCH_CONFIRM, false, false, 0, 0, false}
+};
 
+bool otaStarted = false;
+bool timeConfigured = false;
 
-// ============================================================================
-//      SALVA E CARREGA VALORES
-// ============================================================================
-void salvarPersistentes() {
-  File f = LittleFS.open("/live.dat", "w");
-  if (!f) return;
-  f.printf("%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f",
-           cont1A, cont2A, cont1B, cont2B, cont3B,
-           corr1A, corr2A, corr1B, corr2B, corr3B);
-  f.close();
-}
+void centeredText(const String& text, int16_t y, uint8_t size, uint16_t color);
 
-void carregarPersistentes() {
-  File f = LittleFS.open("/live.dat", "r");
-  if (!f) return;
-  String s = f.readString();
-  f.close();
-
-  int idx[10], c = 0;
-  for (int i = 0; i < s.length(); i++)
-    if (s[i] == ',') idx[c++] = i;
-
-  if (c < 9) return;
-
-  cont1A = s.substring(0, idx[0]).toInt();
-  cont2A = s.substring(idx[0] + 1, idx[1]).toInt();
-  cont1B = s.substring(idx[1] + 1, idx[2]).toInt();
-  cont2B = s.substring(idx[2] + 1, idx[3]).toInt();
-  cont3B = s.substring(idx[3] + 1, idx[4]).toInt();
-
-  corr1A = s.substring(idx[4] + 1, idx[5]).toFloat();
-  corr2A = s.substring(idx[5] + 1, idx[6]).toFloat();
-  corr1B = s.substring(idx[6] + 1, idx[7]).toFloat();
-  corr2B = s.substring(idx[7] + 1, idx[8]).toFloat();
-  corr3B = s.substring(idx[8] + 1).toFloat();
-}
-
-
-// ============================================================================
-//      REGISTRA HISTÓRICO APÓS TIMEOUT
-// ============================================================================
-void registraHistorico() {
-
-  time_t now = time(nullptr);
-  struct tm *t = localtime(&now);
-  char dataHora[25];
-  strftime(dataHora, sizeof(dataHora), "%d/%m/%Y %H:%M", t);
-
-  File file = LittleFS.open("/dados.csv", "a");
-  if (file) {
-    file.printf("%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%s\n",
-                cont1A, cont2A, cont1B, cont2B, cont3B,
-                corr1A, corr2A, corr1B, corr2B, corr3B,
-                dataHora);
-    file.close();
-  }
-
-  cont1A = cont2A = cont1B = cont2B = cont3B = 0;
-  corr1A = corr2A = corr1B = corr2B = corr3B = 0;
-
-  salvarPersistentes();
-  testeIniciado = false;
-}
-
-
-// ============================================================================
-//      HISTÓRICO SEM RAM
-// ============================================================================
-void enviarHistorico(WiFiClient &client) {
-
-  File file = LittleFS.open("/dados.csv", "r");
-  if (!file) {
-    client.println("<h3>Nenhum histórico encontrado.</h3>");
-    return;
-  }
-
-  const int max = 5;
-  int count = 0;
-  unsigned long pos[max];
-
-  while (file.available()) {
-    pos[count % max] = file.position();
-    String linha = file.readStringUntil('\n');
-    count++;
-  }
-
-  int total = (count < max) ? count : max;
-  int inicio = (count >= max) ? (count % max) : 0;
-
-  client.println("<h3>Histórico dos Últimos 5 Testes</h3>");
-  client.println("<table><tr>"
-                 "<th>Data</th><th>C1A</th><th>C2A</th><th>C1B</th><th>C2B</th><th>C3B</th>"
-                 "<th>I1A</th><th>I2A</th><th>I1B</th><th>I2B</th><th>I3B</th></tr>");
-
-  for (int i = 0; i < total; i++) {
-    file.seek(pos[(inicio + i) % max]);
-    String linha = file.readStringUntil('\n');
-
-    int p[11], k = 0;
-    for (int j = 0; j < linha.length(); j++)
-      if (linha[j] == ',') p[k++] = j;
-
-    String c1a = linha.substring(0, p[0]);
-    String c2a = linha.substring(p[0] + 1, p[1]);
-    String c1b = linha.substring(p[1] + 1, p[2]);
-    String c2b = linha.substring(p[2] + 1, p[3]);
-    String c3b = linha.substring(p[3] + 1, p[4]);
-    String i1a = linha.substring(p[4] + 1, p[5]);
-    String i2a = linha.substring(p[5] + 1, p[6]);
-    String i1b = linha.substring(p[6] + 1, p[7]);
-    String i2b = linha.substring(p[7] + 1, p[8]);
-    String i3b = linha.substring(p[8] + 1, p[9]);
-    String data = linha.substring(p[9] + 1);
-
-    client.printf("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
-                  "<td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>",
-                  data.c_str(), c1a.c_str(), c2a.c_str(), c1b.c_str(), c2b.c_str(), c3b.c_str(),
-                  i1a.c_str(), i2a.c_str(), i1b.c_str(), i2b.c_str(), i3b.c_str());
-  }
-
-  client.println("</table>");
+// ---------------------------------------------------------------------------
+// Persistencia dos dados de medicao
+// ---------------------------------------------------------------------------
+void saveLiveData() {
+  File file = LittleFS.open("/live.dat", "w");
+  if (!file) return;
+  file.printf("%lu,%lu,%lu,%lu,%lu,%.3f,%.3f,%.3f,%.3f,%.3f",
+    (unsigned long)cycleCount[0], (unsigned long)cycleCount[1],
+    (unsigned long)cycleCount[2], (unsigned long)cycleCount[3],
+    (unsigned long)cycleCount[4], currentA[0], currentA[1],
+    currentA[2], currentA[3], currentA[4]);
   file.close();
 }
 
+void loadLiveData() {
+  File file = LittleFS.open("/live.dat", "r");
+  if (!file) return;
+  char buffer[112] = {};
+  size_t n = file.readBytesUntil('\n', buffer, sizeof(buffer) - 1);
+  buffer[n] = '\0';
+  file.close();
 
-// ============================================================================
-//      LOOP PRINCIPAL
-// ============================================================================
-void loop() {
-
-  // Recebe do Arduino
-  if (Serial.available()) {
-
-    String dados = Serial.readStringUntil('\n');
-    dados.trim();
-
-    if (dados == "RESET") {
-      registraHistorico();
-      ultimaAtualizacao = millis();
-      return;
+  unsigned long c[5] = {};
+  float a[5] = {};
+  if (sscanf(buffer, "%lu,%lu,%lu,%lu,%lu,%f,%f,%f,%f,%f",
+      &c[0], &c[1], &c[2], &c[3], &c[4],
+      &a[0], &a[1], &a[2], &a[3], &a[4]) == 10) {
+    for (uint8_t i = 0; i < 5; i++) {
+      cycleCount[i] = c[i];
+      currentA[i] = a[i];
     }
+    for (uint8_t i = 0; i < 5; i++) {
+      if (cycleCount[i] > 0) testActive = true;
+    }
+  }
+}
 
-    int idx[10], c = 0;
-    for (int i = 0; i < dados.length(); i++)
-      if (dados[i] == ',') idx[c++] = i;
+void archiveTest() {
+  File file = LittleFS.open("/dados.csv", "a");
+  if (file) {
+    time_t now = time(nullptr);
+    if (now > 100000) {
+      struct tm* tmInfo = localtime(&now);
+      char stamp[24];
+      strftime(stamp, sizeof(stamp), "%d/%m/%Y %H:%M:%S", tmInfo);
+      file.printf("%lu,%lu,%lu,%lu,%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%s\n",
+        (unsigned long)cycleCount[0], (unsigned long)cycleCount[1],
+        (unsigned long)cycleCount[2], (unsigned long)cycleCount[3],
+        (unsigned long)cycleCount[4], currentA[0], currentA[1],
+        currentA[2], currentA[3], currentA[4], stamp);
+    } else {
+      file.printf("%lu,%lu,%lu,%lu,%lu,%.2f,%.2f,%.2f,%.2f,%.2f,SEM_HORA\n",
+        (unsigned long)cycleCount[0], (unsigned long)cycleCount[1],
+        (unsigned long)cycleCount[2], (unsigned long)cycleCount[3],
+        (unsigned long)cycleCount[4], currentA[0], currentA[1],
+        currentA[2], currentA[3], currentA[4]);
+    }
+    file.close();
+  }
 
-    if (c == 9) {
-      cont1A += dados.substring(0, idx[0]).toInt();
-      cont2A += dados.substring(idx[0] + 1, idx[1]).toInt();
-      cont1B += dados.substring(idx[1] + 1, idx[2]).toInt();
-      cont2B += dados.substring(idx[2] + 1, idx[3]).toInt();
-      cont3B += dados.substring(idx[3] + 1, idx[4]).toInt();
+  for (uint8_t i = 0; i < 5; i++) {
+    cycleCount[i] = 0;
+    currentA[i] = 0.0f;
+  }
+  testActive = false;
+  saveLiveData();
+  screenNeedsDraw = true;
+}
 
-      corr1A = dados.substring(idx[4] + 1, idx[5]).toFloat();
-      corr2A = dados.substring(idx[5] + 1, idx[6]).toFloat();
-      corr1B = dados.substring(idx[6] + 1, idx[7]).toFloat();
-      corr2B = dados.substring(idx[7] + 1, idx[8]).toFloat();
-      corr3B = dados.substring(idx[8] + 1).toFloat();
+// ---------------------------------------------------------------------------
+// Recepcao serial nao bloqueante
+// ---------------------------------------------------------------------------
+void processSerialLine(char* line) {
+  while (*line == ' ' || *line == '\r' || *line == '\t') line++;
+  size_t len = strlen(line);
+  while (len > 0 && (line[len - 1] == ' ' || line[len - 1] == '\r' || line[len - 1] == '\t')) {
+    line[--len] = '\0';
+  }
+  if (len == 0) return;
 
-      ultimaAtualizacao = millis();
-      if (!testeIniciado) {
-        tempoInicioTeste = millis();
-        testeIniciado = true;
+  if (strcmp(line, "RESET") == 0) {
+    archiveTest();
+    lastDataMs = millis();
+    return;
+  }
+
+  char* token = strtok(line, ",");
+  long deltas[5] = {};
+  float currents[5] = {};
+  uint8_t field = 0;
+
+  while (token != nullptr && field < 10) {
+    if (field < 5) deltas[field] = atol(token);
+    else currents[field - 5] = atof(token);
+    field++;
+    token = strtok(nullptr, ",");
+  }
+
+  if (field != 10 || token != nullptr) return;
+
+  for (uint8_t i = 0; i < 5; i++) {
+    if (deltas[i] > 0) cycleCount[i] += (uint32_t)deltas[i];
+    currentA[i] = currents[i];
+  }
+
+  lastDataMs = millis();
+  testActive = true;
+  screenNeedsDraw = true;
+}
+
+void serviceSerial() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\n') {
+      if (!serialOverflow) {
+        serialLine[serialLength] = '\0';
+        processSerialLine(serialLine);
       }
+      serialLength = 0;
+      serialOverflow = false;
+    } else if (c != '\r') {
+      if (serialLength < sizeof(serialLine) - 1) serialLine[serialLength++] = c;
+      else serialOverflow = true;
+    }
+  }
+}
 
-      salvarPersistentes();
+// ---------------------------------------------------------------------------
+// Credenciais Wi-Fi e conexao sem bloquear o loop
+// ---------------------------------------------------------------------------
+void loadWifiCredentials() {
+  EEPROM.begin(EEPROM_SIZE);
+  EEPROM.get(0, credentials);
+  if (credentials.magic != CREDENTIAL_MAGIC || credentials.ssid[0] == '\0') {
+    memset(&credentials, 0, sizeof(credentials));
+  }
+}
+
+void saveWifiCredentials() {
+  WifiCredentials data = {};
+  data.magic = CREDENTIAL_MAGIC;
+  selectedSsid.toCharArray(data.ssid, sizeof(data.ssid));
+  enteredPassword.toCharArray(data.password, sizeof(data.password));
+  EEPROM.put(0, data);
+  EEPROM.commit();
+  credentials = data;
+}
+
+void beginWifiConnection(const char* ssid, const char* password) {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  delay(1);
+  WiFi.begin(ssid, password);
+  wifiConnectStarted = millis();
+  wifiConnectPending = true;
+  lastWifiMessage = "CONECTANDO";
+  currentScreen = Screen::WIFI_CONNECTING;
+  screenNeedsDraw = true;
+}
+
+void beginWifiScan() {
+  WiFi.mode(WIFI_STA);
+  networkCount = 0;
+  scanRunning = true;
+  currentScreen = Screen::WIFI_SCANNING;
+  screenNeedsDraw = true;
+  int result = WiFi.scanNetworks(true, true);
+  if (result == WIFI_SCAN_FAILED) {
+    scanRunning = false;
+    currentScreen = Screen::WIFI_LIST;
+    screenNeedsDraw = true;
+  }
+}
+
+void serviceWifi() {
+  if (WiFi.status() == WL_CONNECTED && !timeConfigured) {
+    configTime(-3 * 3600, 0, "pool.ntp.org");
+    timeConfigured = true;
+  }
+
+  if (scanRunning) {
+    int result = WiFi.scanComplete();
+    if (result >= 0) {
+      for (int i = 0; i < result && networkCount < MAX_NETWORKS; i++) {
+        String ssid = WiFi.SSID(i);
+        if (ssid.length() == 0) continue;
+        bool duplicate = false;
+        for (uint8_t j = 0; j < networkCount; j++) {
+          if (ssid.equals(networkNames[j])) {
+            duplicate = true;
+            if (WiFi.RSSI(i) > networkRssi[j]) networkRssi[j] = WiFi.RSSI(i);
+            break;
+          }
+        }
+        if (!duplicate) {
+          ssid.toCharArray(networkNames[networkCount], sizeof(networkNames[networkCount]));
+          networkRssi[networkCount] = WiFi.RSSI(i);
+          networkCount++;
+        }
+      }
+      WiFi.scanDelete();
+      scanRunning = false;
+      networkSelection = 0;
+      currentScreen = Screen::WIFI_LIST;
+      screenNeedsDraw = true;
+    } else if (result == WIFI_SCAN_FAILED) {
+      scanRunning = false;
+      currentScreen = Screen::WIFI_LIST;
+      screenNeedsDraw = true;
     }
   }
 
-  // Timeout 20 min
-  if (testeIniciado && (millis() - ultimaAtualizacao > timeout)) {
-    registraHistorico();
+  if (wifiConnectPending) {
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiConnectPending = false;
+      lastWifiMessage = "CONECTADO";
+      saveWifiCredentials();
+      currentScreen = Screen::WIFI_STATUS;
+      screenNeedsDraw = true;
+    } else if (millis() - wifiConnectStarted > 18000UL) {
+      wifiConnectPending = false;
+      lastWifiMessage = "FALHA NA CONEXAO";
+      currentScreen = Screen::WIFI_PASSWORD;
+      screenNeedsDraw = true;
+    }
   }
 
-  // Servindo página web
-  WiFiClient client = server.accept();
-  if (!client) return;
+#if ENABLE_OTA
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!otaStarted) {
+      ArduinoOTA.setHostname("medidor-corrente");
+      ArduinoOTA.setPassword(OTA_PASSWORD);
+      ArduinoOTA.onStart([]() {
+        tft.fillScreen(COLOR_BG);
+        centeredText("ATUALIZANDO", 100, 2, COLOR_YELLOW);
+        centeredText("NAO DESLIGUE", 132, 1, COLOR_WHITE);
+      });
+      ArduinoOTA.onEnd([]() {
+        tft.fillScreen(COLOR_BG);
+        centeredText("ATUALIZACAO", 100, 2, COLOR_GREEN);
+        centeredText("CONCLUIDA", 128, 2, COLOR_GREEN);
+      });
+      ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+        uint8_t percent = total ? (progress * 100U) / total : 0;
+        tft.fillRect(40, 160, 160, 12, COLOR_DARK);
+        tft.fillRect(40, 160, (uint16_t)(160U * percent / 100U), 12, COLOR_CYAN);
+      });
+      ArduinoOTA.onError([](ota_error_t error) {
+        (void)error;
+        tft.fillScreen(COLOR_BG);
+        centeredText("FALHA NA OTA", 110, 2, COLOR_RED);
+      });
+      ArduinoOTA.begin();
+      otaStarted = true;
+    }
+    ArduinoOTA.handle();
+  }
+#endif
+}
 
-  String req = client.readStringUntil('\r');
-  client.flush();
+// ---------------------------------------------------------------------------
+// Interface grafica
+// ---------------------------------------------------------------------------
+void centeredText(const String& text, int16_t y, uint8_t size, uint16_t color) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.setTextSize(size);
+  tft.setTextColor(color, COLOR_BG);
+  tft.getTextBounds(text.c_str(), 0, 0, &x1, &y1, &w, &h);
+  tft.setCursor((240 - (int16_t)w) / 2, y);
+  tft.print(text);
+}
 
-  client.println("HTTP/1.1 200 OK");
-  client.println("Content-Type: text/html\n");
-  client.println("<html><head><meta charset='UTF-8'><title>Monitor</title>");
+void drawHeader(const char* title) {
+  centeredText(title, 20, 2, COLOR_CYAN);
+  tft.drawFastHLine(34, 48, 172, COLOR_DARK);
+}
 
-  client.println("<style>"
-                 "body{font-family:Arial;background:#f0f2f5;text-align:center;}"
-                 ".container{display:flex;justify-content:center;flex-wrap:wrap;gap:20px;margin-top:20px;}"
-                 ".card{background:white;border-radius:15px;box-shadow:0 4px 12px rgba(0,0,0,0.1);padding:20px;width:200px;}"
-                 ".valor{font-size:40px;font-weight:bold;}"
-                 ".corrente{font-size:18px;color:#555;}"
-                 "table{border-collapse:collapse;margin:20px auto;width:95%;background:white;border-radius:10px;}"
-                 "th,td{border:1px solid #ddd;padding:8px;text-align:center;}th{background:#007bff;color:white;}"
-                 "</style></head><body>");
+void drawFooter(const char* text) {
+  tft.drawFastHLine(34, 207, 172, COLOR_DARK);
+  centeredText(text, 216, 1, COLOR_GREY);
+}
 
-  client.println("<h2>Monitoramento</h2>");
+void drawHomeStatic() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("MEDICAO");
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_GREY, COLOR_BG);
+  tft.setCursor(36, 54);
+  tft.print("CANAL");
+  tft.setCursor(91, 54);
+  tft.print("CICLOS");
+  tft.setCursor(158, 54);
+  tft.print("CORRENTE");
+  for (uint8_t i = 0; i < 5; i++) {
+    int16_t y = 72 + i * 26;
+    tft.drawFastHLine(36, y + 17, 168, COLOR_DARK);
+  }
+  drawFooter("OK: MENU");
+  screenNeedsDraw = false;
+  lastDisplayMs = 0;
+}
 
-  client.println("<div class='container'>");
-  client.printf("<div class='card'><h3>1A</h3><div class='valor'>%d</div><div class='corrente'>%.2f A</div></div>", cont1A, corr1A);
-  client.printf("<div class='card'><h3>2A</h3><div class='valor'>%d</div><div class='corrente'>%.2f A</div></div>", cont2A, corr2A);
-  client.printf("<div class='card'><h3>1B</h3><div class='valor'>%d</div><div class='corrente'>%.2f A</div></div>", cont1B, corr1B);
-  client.printf("<div class='card'><h3>2B</h3><div class='valor'>%d</div><div class='corrente'>%.2f A</div></div>", cont2B, corr2B);
-  client.printf("<div class='card'><h3>3B</h3><div class='valor'>%d</div><div class='corrente'>%.2f A</div></div>", cont3B, corr3B);
-  client.println("</div>");
+void drawChannelRow(uint8_t i) {
+  int16_t y = 72 + i * 26;
+  char countText[12];
+  char currentText[12];
+  snprintf(countText, sizeof(countText), "%lu", (unsigned long)cycleCount[i]);
+  snprintf(currentText, sizeof(currentText), "%.2fA", currentA[i]);
 
-  enviarHistorico(client);
+  tft.fillRect(35, y - 2, 170, 19, COLOR_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_WHITE, COLOR_BG);
+  tft.setCursor(39, y + 3);
+  tft.print(CHANNEL_NAMES[i]);
 
-  client.println("</body></html>");
-  client.stop();
+  tft.setTextColor(COLOR_YELLOW, COLOR_BG);
+  tft.setCursor(91, y + 3);
+  tft.print(countText);
+
+  tft.setTextColor(COLOR_GREEN, COLOR_BG);
+  tft.setCursor(158, y + 3);
+  tft.print(currentText);
+}
+
+void drawHome() {
+  if (screenNeedsDraw) drawHomeStatic();
+  for (uint8_t i = 0; i < 5; i++) drawChannelRow(i);
+
+  // Indicador de Wi-Fi no cabecalho; evita sobrepor a quinta linha de medicao.
+  tft.fillCircle(196, 27, 4, WiFi.status() == WL_CONNECTED ? COLOR_GREEN : COLOR_GREY);
+}
+
+void drawListItem(uint8_t index, uint8_t selected, int16_t y, const String& label) {
+  bool active = index == selected;
+  if (active) {
+    tft.fillRoundRect(25, y - 5, 190, 25, 5, COLOR_DARK);
+    tft.drawRoundRect(25, y - 5, 190, 25, 5, COLOR_CYAN);
+  }
+  tft.setTextSize(1);
+  tft.setTextColor(active ? COLOR_YELLOW : COLOR_WHITE, COLOR_BG);
+  tft.setCursor(34, y + 2);
+  tft.print(active ? "> " : "  ");
+  String shown = label;
+  if (shown.length() > 23) shown = shown.substring(0, 23);
+  tft.print(shown);
+}
+
+void drawMenu() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("MENU");
+  const char* items[] = {"CONFIGURAR WI-FI", "STATUS DA REDE", "VOLTAR"};
+  for (uint8_t i = 0; i < 3; i++) drawListItem(i, menuSelection, 83 + i * 34, items[i]);
+  drawFooter("BAIXO: AVANCAR  OK: ENTRAR");
+}
+
+void drawWifiScanning() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("WI-FI");
+  centeredText("PROCURANDO REDES", 91, 1, COLOR_WHITE);
+  centeredText("AGUARDE...", 119, 2, COLOR_YELLOW);
+  drawFooter("BUSCANDO SINAIS");
+}
+
+void drawWifiList() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("REDES WI-FI");
+  uint8_t total = networkCount + 1; // ultimo item: VOLTAR
+  if (networkCount == 0) centeredText("NENHUMA REDE", 83, 1, COLOR_YELLOW);
+
+  uint8_t first = networkSelection > 2 ? networkSelection - 2 : 0;
+  for (uint8_t row = 0; row < 4 && first + row < total; row++) {
+    uint8_t index = first + row;
+    String label = index == networkCount ? "VOLTAR" : String(networkNames[index]);
+    if (index < networkCount) label += "  " + String(networkRssi[index]) + "dBm";
+    drawListItem(index, networkSelection, 70 + row * 31, label);
+  }
+  drawFooter("BAIXO: AVANCAR  OK: SELECIONAR");
+}
+
+void drawPassword() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("SENHA WI-FI");
+  String shownSsid = selectedSsid;
+  if (shownSsid.length() > 23) shownSsid = shownSsid.substring(0, 23);
+  centeredText(shownSsid, 57, 1, COLOR_WHITE);
+
+  String masked;
+  uint8_t start = enteredPassword.length() > 18 ? enteredPassword.length() - 18 : 0;
+  for (uint8_t i = start; i < enteredPassword.length(); i++) masked += '*';
+  centeredText(masked.length() ? masked : "(VAZIA)", 79, 2, COLOR_GREEN);
+
+  String selected;
+  if (keyboardSelection < KEYBOARD_CHAR_COUNT) selected = String(KEYBOARD_ITEMS[keyboardSelection]);
+  else if (keyboardSelection == KEY_ACTION_DELETE) selected = "APAGAR";
+  else if (keyboardSelection == KEY_ACTION_CONNECT) selected = "CONECTAR";
+  else selected = "VOLTAR";
+
+  tft.drawRoundRect(47, 111, 146, 43, 7, COLOR_CYAN);
+  centeredText(selected, 126, 2, COLOR_YELLOW);
+  drawFooter("BAIXO: PROXIMO  OK: ESCOLHER");
+}
+
+void drawConnecting() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("WI-FI");
+  centeredText("CONECTANDO...", 91, 2, COLOR_YELLOW);
+  centeredText(selectedSsid, 126, 1, COLOR_WHITE);
+  drawFooter("AGUARDE");
+}
+
+void drawWifiStatus() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("STATUS WI-FI");
+  if (WiFi.status() == WL_CONNECTED) {
+    centeredText("CONECTADO", 75, 2, COLOR_GREEN);
+    centeredText(WiFi.SSID(), 111, 1, COLOR_WHITE);
+    centeredText(WiFi.localIP().toString(), 139, 1, COLOR_CYAN);
+    centeredText(String(WiFi.RSSI()) + " dBm", 163, 1, COLOR_GREY);
+  } else {
+    centeredText("DESCONECTADO", 91, 2, COLOR_RED);
+    centeredText(lastWifiMessage, 126, 1, COLOR_GREY);
+  }
+  drawFooter("OK: VOLTAR");
+}
+
+void drawCurrentScreen() {
+  switch (currentScreen) {
+    case Screen::HOME: drawHome(); break;
+    case Screen::MENU: drawMenu(); break;
+    case Screen::WIFI_SCANNING: drawWifiScanning(); break;
+    case Screen::WIFI_LIST: drawWifiList(); break;
+    case Screen::WIFI_PASSWORD: drawPassword(); break;
+    case Screen::WIFI_CONNECTING: drawConnecting(); break;
+    case Screen::WIFI_STATUS: drawWifiStatus(); break;
+  }
+  screenNeedsDraw = false;
+}
+
+// ---------------------------------------------------------------------------
+// Navegacao com dois sensores: BAIXO e CONFIRMAR
+// ---------------------------------------------------------------------------
+void goBack() {
+  if (currentScreen == Screen::MENU) {
+    currentScreen = Screen::HOME;
+  } else if (currentScreen == Screen::WIFI_LIST) {
+    currentScreen = Screen::MENU;
+    menuSelection = 0;
+  } else if (currentScreen == Screen::WIFI_PASSWORD) {
+    currentScreen = Screen::WIFI_LIST;
+  } else if (currentScreen == Screen::WIFI_STATUS) {
+    currentScreen = Screen::MENU;
+    menuSelection = 1;
+  } else if (currentScreen == Screen::WIFI_CONNECTING) {
+    return;
+  }
+  screenNeedsDraw = true;
+}
+
+void handleShortPress(uint8_t button) {
+  if (button == 0) { // BAIXO
+    switch (currentScreen) {
+      case Screen::HOME:
+        break;
+      case Screen::MENU:
+        menuSelection = (menuSelection + 1) % 3;
+        screenNeedsDraw = true;
+        break;
+      case Screen::WIFI_LIST:
+        networkSelection = (networkSelection + 1) % (networkCount + 1);
+        screenNeedsDraw = true;
+        break;
+      case Screen::WIFI_PASSWORD:
+        keyboardSelection = (keyboardSelection + 1) % KEY_ITEM_COUNT;
+        screenNeedsDraw = true;
+        break;
+      default:
+        break;
+    }
+    return;
+  }
+
+  // CONFIRMAR
+  switch (currentScreen) {
+    case Screen::HOME:
+      currentScreen = Screen::MENU;
+      menuSelection = 0;
+      screenNeedsDraw = true;
+      break;
+
+    case Screen::MENU:
+      if (menuSelection == 0) {
+        beginWifiScan();
+      } else if (menuSelection == 1) {
+        currentScreen = Screen::WIFI_STATUS;
+        screenNeedsDraw = true;
+      } else {
+        goBack();
+      }
+      break;
+
+    case Screen::WIFI_LIST:
+      if (networkSelection == networkCount) {
+        goBack();
+      } else if (networkCount > 0) {
+        selectedSsid = networkNames[networkSelection];
+        enteredPassword = "";
+        keyboardSelection = 0;
+        currentScreen = Screen::WIFI_PASSWORD;
+        screenNeedsDraw = true;
+      }
+      break;
+
+    case Screen::WIFI_PASSWORD:
+      if (keyboardSelection < KEYBOARD_CHAR_COUNT) {
+        if (enteredPassword.length() < 63) enteredPassword += KEYBOARD_ITEMS[keyboardSelection];
+        screenNeedsDraw = true;
+      } else if (keyboardSelection == KEY_ACTION_DELETE) {
+        if (enteredPassword.length() > 0) enteredPassword.remove(enteredPassword.length() - 1);
+        screenNeedsDraw = true;
+      } else if (keyboardSelection == KEY_ACTION_CONNECT) {
+        beginWifiConnection(selectedSsid.c_str(), enteredPassword.c_str());
+      } else {
+        goBack();
+      }
+      break;
+
+    case Screen::WIFI_STATUS:
+      goBack();
+      break;
+
+    case Screen::WIFI_CONNECTING:
+      break;
+  }
+}
+
+void handleLongPress(uint8_t button) {
+  // Pressionar BAIXO por mais tempo na tela inicial abre o menu rapidamente.
+  if (button == 0 && currentScreen == Screen::HOME) {
+    currentScreen = Screen::MENU;
+    menuSelection = 0;
+    screenNeedsDraw = true;
+  }
+}
+
+void serviceButtons() {
+  unsigned long now = millis();
+  for (uint8_t i = 0; i < 2; i++) {
+    TouchState& b = touchButtons[i];
+    bool reading = digitalRead(b.pin) == TOUCH_ACTIVE_LEVEL;
+
+    if (reading != b.raw) {
+      b.raw = reading;
+      b.rawChangedAt = now;
+    }
+
+    if ((now - b.rawChangedAt) >= TOUCH_DEBOUNCE_MS && b.stable != b.raw) {
+      b.stable = b.raw;
+      if (b.stable) {
+        b.pressedAt = now;
+        b.longHandled = false;
+      } else if (!b.longHandled) {
+        handleShortPress(i);
+      }
+    }
+
+    if (b.stable && !b.longHandled && (now - b.pressedAt) >= 1200UL) {
+      b.longHandled = true;
+      handleLongPress(i);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Inicializacao e loop
+// ---------------------------------------------------------------------------
+void setup() {
+  pinMode(TOUCH_DOWN, INPUT);
+  pinMode(TOUCH_CONFIRM, INPUT);
+
+  Serial.begin(115200); // RX recebe o Arduino; nao imprimir diagnosticos nesta UART.
+  SPI.begin();
+  tft.begin();
+  tft.setRotation(0);
+  tft.fillScreen(COLOR_BG);
+  centeredText("INICIALIZANDO", 110, 1, COLOR_CYAN);
+
+  if (!LittleFS.begin()) {
+    // O display continua funcionando mesmo se o sistema de arquivos falhar.
+  }
+
+  loadLiveData();
+  loadWifiCredentials();
+
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.mode(WIFI_STA);
+
+  if (credentials.magic == CREDENTIAL_MAGIC && credentials.ssid[0] != '\0') {
+    WiFi.begin(credentials.ssid, credentials.password);
+  }
+
+  lastDataMs = millis();
+  lastPersistMs = millis();
+  currentScreen = Screen::HOME;
+  screenNeedsDraw = true;
+}
+
+void loop() {
+  serviceSerial();
+  serviceButtons();
+  serviceWifi();
+
+  unsigned long now = millis();
+
+  if (testActive && (now - lastDataMs > TEST_TIMEOUT_MS)) {
+    archiveTest();
+  }
+
+  if (now - lastPersistMs >= PERSIST_INTERVAL_MS) {
+    saveLiveData();
+    lastPersistMs = now;
+  }
+
+  if (currentScreen == Screen::HOME) {
+    if (screenNeedsDraw || now - lastDisplayMs >= 500UL) {
+      drawCurrentScreen();
+      lastDisplayMs = now;
+    }
+  } else if (screenNeedsDraw) {
+    drawCurrentScreen();
+  }
+
+  yield();
 }
