@@ -124,7 +124,11 @@ def history():
         rows=c.execute("SELECT * FROM tests ORDER BY id DESC LIMIT 100").fetchall(); out=[]
         for t in rows:
             states=c.execute("SELECT channel,cycles FROM channel_state WHERE test_id=?",(t["id"],)).fetchall()
-            out.append({"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"started_at":datetime.fromtimestamp(t["started_at"]).astimezone().isoformat(timespec="seconds"),"duration_seconds":(t["ended_at"] or time.time())-t["started_at"],"channels":{r["channel"]:r["cycles"] for r in states}})
+            channel_results={}
+            for row in states:
+                avg,limit,n=stats(c,t["id"],row["channel"])
+                channel_results[row["channel"]]={"cycles":row["cycles"],"average_interval_s":avg}
+            out.append({"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"started_at":datetime.fromtimestamp(t["started_at"]).astimezone().isoformat(timespec="seconds"),"duration_seconds":(t["ended_at"] or time.time())-t["started_at"],"channels":channel_results})
         return jsonify(out)
 
 init()
