@@ -50,3 +50,16 @@ Os sensores devem fornecer nivel logico HIGH quando tocados. Confirme a configur
 3. O firmware reserva a UART RX para o Arduino; nao use o monitor serial para diagnosticos durante a medicao.
 4. A configuracao Wi-Fi e feita pelo menu do display e fica armazenada na EEPROM.
 5. O display e os sensores devem compartilhar GND com o NodeMCU.
+
+
+## Saída de comando de parada
+
+- GPIO: **D0 / GPIO16**.
+- Função: somente solicitar a parada do mecanismo.
+- Acionamento padrão: nível HIGH por 1 segundo; depois retorna a LOW.
+- A saída é inicializada no estado inativo durante o boot.
+- D0 foi escolhido para não conflitar com I2C (D1/D2), sensores touch (D5/D6) ou UART RX (GPIO3).
+- A tela OLED exige confirmação antes de enviar o pulso: MENU → PARAR ENSAIO → CONFIRMAR.
+- O firmware não comanda a retomada. A retomada permanece manual pelo comando original da máquina.
+
+**Atenção:** GPIO do ESP8266 é sinal lógico de 3,3 V e não deve alimentar diretamente bobina, válvula ou carga. Use interface/driver apropriado para o módulo de relé. O nível ativo pode ser alterado em compilação por `STOP_OUTPUT_ACTIVE_LEVEL` caso o módulo seja acionado em LOW. Confirme a lógica do módulo antes de conectar ao equipamento.
