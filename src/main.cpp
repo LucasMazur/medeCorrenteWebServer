@@ -20,7 +20,7 @@
 // ============================================================================
 // MEDIDOR DE CORRENTE - NodeMCU ESP8266 + OLED I2C 128x64 (SSD1306)
 // Arduino -> UART 115200 -> NodeMCU -> display
-// Sem servidor Web. Wi-Fi reservado para configuracao e futura integracao JSON.
+// Envia telemetria JSON por HTTP ao servidor local; display e OTA continuam ativos.
 // ============================================================================
 
 // I2C padrao do ESP8266: SDA=D2 (GPIO4), SCL=D1 (GPIO5).
