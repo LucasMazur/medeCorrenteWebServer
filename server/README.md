@@ -23,3 +23,12 @@ O banco SQLite fica em data/ensaios.sqlite3. O banco é local e está excluído 
 O sistema usa os 30 intervalos mais recentes. Após 3 intervalos válidos, o limite é o maior entre 1,5 vezes a média e média + 3 desvios padrão. Se o próximo acionamento não ocorrer antes desse limite, o canal gera alerta. Esse critério é configurável e deve ser validado com o ritmo real do ensaio; não é um limite normativo.
 
 Os intervalos são calculados com o horário de recepção no servidor. Atrasos de rede podem introduzir pequena variação.
+
+## Pausa e retomada do ensaio
+
+- A opção **PARAR ENSAIO** no OLED gera o pulso físico na saída D0 e envia ao servidor uma solicitação de pausa.
+- O dashboard identifica o ensaio como **PAUSADO** e deixa de contabilizar novos dados de telemetria enquanto estiver pausado.
+- Depois de rearmar a máquina manualmente pelo comando original, clique em **Registrar retomada**. Esse botão apenas registra o evento no software; não aciona a máquina.
+- **Finalizar ensaio** encerra o registro, independentemente de estar em execução ou pausado.
+- Os eventos de início, pausa, retomada e finalização ficam armazenados na tabela `execution_events`.
+- A atualização do banco adiciona as colunas de pausa sem apagar os ensaios anteriores.
