@@ -15,9 +15,9 @@ Descubra o IPv4 do computador com ipconfig. Edite o arquivo local include/secret
 Grave o firmware pela USB. ESP8266 e computador devem estar na mesma rede. Libere TCP 5000 no Firewall do Windows para rede privada.
 
 ## Operação
-Preencha nome do ensaio, tipo de interruptor e linha e clique Iniciar antes de iniciar a ciclagem. O painel atualiza a cada 500 ms. Finalize no painel ou use RESET do Arduino.
+Antes de cada ensaio, pressione RESET no Arduino para zerar os contadores. Em seguida, preencha nome do ensaio, tipo de interruptor e linha e clique Iniciar antes de começar a ciclagem. O painel atualiza a cada 500 ms. Finalize no painel ou use RESET do Arduino ao concluir.
 
-O banco SQLite fica em data/ensaios.sqlite3.
+O banco SQLite fica em data/ensaios.sqlite3. O banco é local e está excluído do Git.
 
 ## Critério inicial de alerta
 O sistema usa os 30 intervalos mais recentes. Após 3 intervalos válidos, o limite é o maior entre 1,5 vezes a média e média + 3 desvios padrão. Se o próximo acionamento não ocorrer antes desse limite, o canal gera alerta. Esse critério é configurável e deve ser validado com o ritmo real do ensaio; não é um limite normativo.
