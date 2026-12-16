@@ -72,8 +72,9 @@ public:
   size_t write(uint8_t ch) override {
     if (ch == '\n') { cursorX = 0; cursorY += textSize > 1 ? 12 : 8; return 1; }
     if (ch == '\r') return 1;
-    uint16_t glyphWidth = oled.getGlyphWidth(ch);
-    oled.drawGlyph(cursorX, cursorY, ch);
+    char glyph[2] = {(char)ch, '\0'};
+    uint16_t glyphWidth = oled.getStrWidth(glyph);
+    oled.drawStr(cursorX, cursorY, glyph);
     cursorX += glyphWidth;
     return 1;
   }
