@@ -2,6 +2,7 @@ import os, sqlite3, time, math, statistics
 from pathlib import Path
 from datetime import datetime
 from threading import RLock
+from contextlib import contextmanager
 from flask import Flask, jsonify, render_template, request
 
 ROOT=Path(__file__).resolve().parent
@@ -17,8 +18,20 @@ def connect():
     c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON"); return c
 
+@contextmanager
+def db_session():
+    c=connect()
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
 def init():
-    with connect() as c:
+    with db_session() as c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS tests(id INTEGER PRIMARY KEY,name TEXT NOT NULL,switch_type TEXT NOT NULL,product_line TEXT NOT NULL,started_at REAL NOT NULL,ended_at REAL,status TEXT NOT NULL DEFAULT 'running');
         CREATE TABLE IF NOT EXISTS channel_state(test_id INTEGER NOT NULL REFERENCES tests(id),channel TEXT NOT NULL,cycles INTEGER NOT NULL DEFAULT 0,current_a REAL NOT NULL DEFAULT 0,last_event_at REAL,PRIMARY KEY(test_id,channel));
@@ -55,7 +68,7 @@ def home(): return render_template("dashboard.html")
 
 @app.get("/api/state")
 def state():
-    with connect() as c:
+    with db_session() as c:
         t=active(c)
         return jsonify({"running":bool(t),"test":snapshot(c,t) if t else None})
 
@@ -107,7 +120,7 @@ def telemetry():
 
 @app.get("/api/tests")
 def history():
-    with connect() as c:
+    with db_session() as c:
         rows=c.execute("SELECT * FROM tests ORDER BY id DESC LIMIT 100").fetchall(); out=[]
         for t in rows:
             states=c.execute("SELECT channel,cycles FROM channel_state WHERE test_id=?",(t["id"],)).fetchall()
