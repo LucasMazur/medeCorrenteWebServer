@@ -195,12 +195,10 @@ void sendTelemetryToServer(bool resetEvent = false) {
 
   char payload[420];
   if (resetEvent) {
-    snprintf(payload, sizeof(payload), "{\\"device\\":\\"medidor-corrente\\",\\"event\\":\\"reset\\"}");
+    snprintf(payload, sizeof(payload), R"({"device":"medidor-corrente","event":"reset"})");
   } else {
     snprintf(payload, sizeof(payload),
-      "{\\"device\\":\\"medidor-corrente\\",\\"uptime_ms\\":%lu,"
-      "\\"cycles\\":{\\"1A\\":%lu,\\"2A\\":%lu,\\"1B\\":%lu,\\"2B\\":%lu,\\"3B\\":%lu},"
-      "\\"currents_a\\":{\\"1A\\":%.3f,\\"2A\\":%.3f,\\"1B\\":%.3f,\\"2B\\":%.3f,\\"3B\\":%.3f}}",
+      R"({"device":"medidor-corrente","uptime_ms":%lu,"cycles":{"1A":%lu,"2A":%lu,"1B":%lu,"2B":%lu,"3B":%lu},"currents_a":{"1A":%.3f,"2A":%.3f,"1B":%.3f,"2B":%.3f,"3B":%.3f}})",
       millis(),
       (unsigned long)cycleCount[0], (unsigned long)cycleCount[1],
       (unsigned long)cycleCount[2], (unsigned long)cycleCount[3],
@@ -210,7 +208,6 @@ void sendTelemetryToServer(bool resetEvent = false) {
   http.POST((uint8_t*)payload, strlen(payload));
   http.end();
 }
-
 
 // ---------------------------------------------------------------------------
 // Persistencia dos dados de medicao
