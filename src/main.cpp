@@ -2,10 +2,9 @@
 #include <ESP8266WiFi.h>
 #include <LittleFS.h>
 #include <EEPROM.h>
-#include <SPI.h>
+#include <Wire.h>
 #include <time.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_GC9A01A.h>
+#include <U8g2lib.h>
 
 #if __has_include("secrets.h")
   #include "secrets.h"
@@ -18,31 +17,90 @@
 #endif
 
 // ============================================================================
-// MEDIDOR DE CORRENTE - NodeMCU ESP8266 + GC9A01 240x240
+// MEDIDOR DE CORRENTE - NodeMCU ESP8266 + OLED I2C 128x64 (SSD1306)
 // Arduino -> UART 115200 -> NodeMCU -> display
 // Sem servidor Web. Wi-Fi reservado para configuracao e futura integracao JSON.
 // ============================================================================
 
-// Pinos NodeMCU. UART RX (GPIO3) permanece reservado para o Arduino.
-constexpr uint8_t TFT_CS = D2;
-constexpr uint8_t TFT_DC = D0;
-// RST do display deve ficar ligado a 3V3; o driver usa reset por software.
-constexpr uint8_t TOUCH_DOWN = D1;
+// I2C padrao do ESP8266: SDA=D2 (GPIO4), SCL=D1 (GPIO5).
+// UART RX (GPIO3) permanece reservado para o Arduino.
+constexpr uint8_t TOUCH_DOWN = D5;
 constexpr uint8_t TOUCH_CONFIRM = D6;
 constexpr uint8_t TOUCH_ACTIVE_LEVEL = HIGH;
 constexpr uint16_t TOUCH_DEBOUNCE_MS = 35;
 
-Adafruit_GC9A01A tft(TFT_CS, TFT_DC, -1);
+// O modulo fotografado nao identifica o controlador. Comecamos com SSD1306,
+ // endereco I2C 0x3C. Se a tela ficar em branco, testar SH1106 via macro abaixo.
+#ifdef OLED_DRIVER_SH1106
+U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+#else
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
+#endif
 
-// Cores RGB565
-constexpr uint16_t COLOR_BG = GC9A01A_BLACK;
-constexpr uint16_t COLOR_WHITE = GC9A01A_WHITE;
-constexpr uint16_t COLOR_CYAN = GC9A01A_CYAN;
-constexpr uint16_t COLOR_GREEN = GC9A01A_GREEN;
-constexpr uint16_t COLOR_YELLOW = GC9A01A_YELLOW;
-constexpr uint16_t COLOR_RED = GC9A01A_RED;
-constexpr uint16_t COLOR_GREY = 0x8410;
-constexpr uint16_t COLOR_DARK = 0x2104;
+// Adaptador pequeno para preservar a API grafica usada pelo firmware anterior.
+class OledDisplay : public Print {
+public:
+  void begin() {
+    oled.setI2CAddress(0x3C * 2);
+    oled.begin();
+    oled.setFontMode(1);
+    oled.setDrawColor(1);
+    oled.clearBuffer();
+  }
+  void setRotation(uint8_t) {}
+  void fillScreen(uint16_t color) {
+    if (color == COLOR_BG) { oled.setDrawColor(0); oled.clearBuffer(); }
+    else { oled.setDrawColor(1); oled.drawBox(0, 0, 128, 64); }
+    oled.setDrawColor(1);
+  }
+  void setTextSize(uint8_t size) {
+    textSize = size;
+    oled.setFont(size > 1 ? u8g2_font_6x12_tf : u8g2_font_5x8_tf);
+  }
+  void setTextColor(uint16_t color, uint16_t = 0) { oled.setDrawColor(color == COLOR_BG ? 0 : 1); }
+  void setCursor(int16_t x, int16_t y) { cursorX = x; cursorY = y; }
+  size_t write(uint8_t ch) override {
+    if (ch == '\\n') { cursorX = 0; cursorY += textSize > 1 ? 12 : 8; return 1; }
+    if (ch == '\\r') return 1;
+    uint16_t glyphWidth = oled.getGlyphWidth(ch);
+    oled.drawGlyph(cursorX, cursorY, ch);
+    cursorX += glyphWidth;
+    return 1;
+  }
+  void getTextBounds(const char* s, int16_t, int16_t, int16_t* x, int16_t* y, uint16_t* w, uint16_t* h) {
+    *x = 0; *y = 0; *w = oled.getStrWidth(s); *h = textSize > 1 ? 12 : 8;
+  }
+  void drawFastHLine(int16_t x, int16_t y, int16_t w, uint16_t color) {
+    oled.setDrawColor(color == COLOR_BG ? 0 : 1); oled.drawHLine(x, y, w); oled.setDrawColor(1);
+  }
+  void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) {
+    oled.setDrawColor(color == COLOR_BG ? 0 : 1); oled.drawBox(x, y, w, h); oled.setDrawColor(1);
+  }
+  void fillCircle(int16_t x, int16_t y, int16_t r, uint16_t color) {
+    oled.setDrawColor(color == COLOR_BG ? 0 : 1); oled.drawDisc(x, y, r); oled.setDrawColor(1);
+  }
+  void fillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint16_t color) {
+    oled.setDrawColor(color == COLOR_BG ? 0 : 1); oled.drawRBox(x, y, w, h, r); oled.setDrawColor(1);
+  }
+  void drawRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint16_t color) {
+    oled.setDrawColor(color == COLOR_BG ? 0 : 1); oled.drawRFrame(x, y, w, h, r); oled.setDrawColor(1);
+  }
+  void sendBuffer() { oled.sendBuffer(); }
+private:
+  int16_t cursorX = 0, cursorY = 0;
+  uint8_t textSize = 1;
+};
+OledDisplay tft;
+
+// Identificadores de cor logica: OLED monocromatico (1=aceso, 0=apagado).
+constexpr uint16_t COLOR_BG = 0;
+constexpr uint16_t COLOR_WHITE = 1;
+constexpr uint16_t COLOR_CYAN = 1;
+constexpr uint16_t COLOR_GREEN = 1;
+constexpr uint16_t COLOR_YELLOW = 1;
+constexpr uint16_t COLOR_RED = 1;
+constexpr uint16_t COLOR_GREY = 1;
+constexpr uint16_t COLOR_DARK = 1;
 
 // Dados recebidos do Arduino: deltas 1A,2A,1B,2B,3B e correntes 1A,2A,1B,2B,3B.
 const char* const CHANNEL_NAMES[5] = {"1A", "2A", "1B", "2B", "3B"};
@@ -351,23 +409,27 @@ void serviceWifi() {
       ArduinoOTA.setPassword(OTA_PASSWORD);
       ArduinoOTA.onStart([]() {
         tft.fillScreen(COLOR_BG);
-        centeredText("ATUALIZANDO", 100, 2, COLOR_YELLOW);
-        centeredText("NAO DESLIGUE", 132, 1, COLOR_WHITE);
+        centeredText("ATUALIZANDO", 25, 1, COLOR_YELLOW);
+        centeredText("NAO DESLIGUE", 38, 1, COLOR_WHITE);
+        tft.sendBuffer();
       });
       ArduinoOTA.onEnd([]() {
         tft.fillScreen(COLOR_BG);
-        centeredText("ATUALIZACAO", 100, 2, COLOR_GREEN);
-        centeredText("CONCLUIDA", 128, 2, COLOR_GREEN);
+        centeredText("ATUALIZACAO", 25, 1, COLOR_GREEN);
+        centeredText("CONCLUIDA", 38, 1, COLOR_GREEN);
+        tft.sendBuffer();
       });
       ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
         uint8_t percent = total ? (progress * 100U) / total : 0;
-        tft.fillRect(40, 160, 160, 12, COLOR_DARK);
-        tft.fillRect(40, 160, (uint16_t)(160U * percent / 100U), 12, COLOR_CYAN);
+        tft.fillRect(4, 48, 120, 8, COLOR_DARK);
+        tft.fillRect(4, 48, (uint16_t)(120U * percent / 100U), 8, COLOR_CYAN);
+        tft.sendBuffer();
       });
       ArduinoOTA.onError([](ota_error_t error) {
         (void)error;
         tft.fillScreen(COLOR_BG);
-        centeredText("FALHA NA OTA", 110, 2, COLOR_RED);
+        centeredText("FALHA NA OTA", 30, 1, COLOR_RED);
+        tft.sendBuffer();
       });
       ArduinoOTA.begin();
       otaStarted = true;
@@ -386,18 +448,18 @@ void centeredText(const String& text, int16_t y, uint8_t size, uint16_t color) {
   tft.setTextSize(size);
   tft.setTextColor(color, COLOR_BG);
   tft.getTextBounds(text.c_str(), 0, 0, &x1, &y1, &w, &h);
-  tft.setCursor((240 - (int16_t)w) / 2, y);
+  tft.setCursor((128 - (int16_t)w) / 2, y);
   tft.print(text);
 }
 
 void drawHeader(const char* title) {
-  centeredText(title, 20, 2, COLOR_CYAN);
-  tft.drawFastHLine(34, 48, 172, COLOR_DARK);
+  centeredText(title, 10, 1, COLOR_CYAN);
+  tft.drawFastHLine(2, 15, 124, COLOR_DARK);
 }
 
 void drawFooter(const char* text) {
-  tft.drawFastHLine(34, 207, 172, COLOR_DARK);
-  centeredText(text, 216, 1, COLOR_GREY);
+  tft.drawFastHLine(2, 55, 124, COLOR_DARK);
+  centeredText(text, 63, 1, COLOR_GREY);
 }
 
 void drawHomeStatic() {
@@ -405,15 +467,12 @@ void drawHomeStatic() {
   drawHeader("MEDICAO");
   tft.setTextSize(1);
   tft.setTextColor(COLOR_GREY, COLOR_BG);
-  tft.setCursor(36, 54);
-  tft.print("CANAL");
-  tft.setCursor(91, 54);
-  tft.print("CICLOS");
-  tft.setCursor(158, 54);
-  tft.print("CORRENTE");
+  tft.setCursor(3, 23); tft.print("CANAL");
+  tft.setCursor(43, 23); tft.print("CICLOS");
+  tft.setCursor(91, 23); tft.print("A");
   for (uint8_t i = 0; i < 5; i++) {
-    int16_t y = 72 + i * 26;
-    tft.drawFastHLine(36, y + 17, 168, COLOR_DARK);
+    int16_t y = 31 + i * 5;
+    tft.drawFastHLine(2, y + 1, 124, COLOR_DARK);
   }
   drawFooter("OK: MENU");
   screenNeedsDraw = false;
@@ -421,24 +480,24 @@ void drawHomeStatic() {
 }
 
 void drawChannelRow(uint8_t i) {
-  int16_t y = 72 + i * 26;
+  int16_t y = 31 + i * 5;
   char countText[12];
   char currentText[12];
   snprintf(countText, sizeof(countText), "%lu", (unsigned long)cycleCount[i]);
-  snprintf(currentText, sizeof(currentText), "%.2fA", currentA[i]);
+  snprintf(currentText, sizeof(currentText), "%.1f", currentA[i]);
 
-  tft.fillRect(35, y - 2, 170, 19, COLOR_BG);
+  tft.fillRect(2, y - 4, 124, 6, COLOR_BG);
   tft.setTextSize(1);
   tft.setTextColor(COLOR_WHITE, COLOR_BG);
-  tft.setCursor(39, y + 3);
+  tft.setCursor(3, y);
   tft.print(CHANNEL_NAMES[i]);
 
   tft.setTextColor(COLOR_YELLOW, COLOR_BG);
-  tft.setCursor(91, y + 3);
+  tft.setCursor(43, y);
   tft.print(countText);
 
   tft.setTextColor(COLOR_GREEN, COLOR_BG);
-  tft.setCursor(158, y + 3);
+  tft.setCursor(94, y);
   tft.print(currentText);
 }
 
@@ -447,21 +506,21 @@ void drawHome() {
   for (uint8_t i = 0; i < 5; i++) drawChannelRow(i);
 
   // Indicador de Wi-Fi no cabecalho; evita sobrepor a quinta linha de medicao.
-  tft.fillCircle(196, 27, 4, WiFi.status() == WL_CONNECTED ? COLOR_GREEN : COLOR_GREY);
+  tft.fillCircle(122, 7, 3, WiFi.status() == WL_CONNECTED ? COLOR_GREEN : COLOR_GREY);
 }
 
 void drawListItem(uint8_t index, uint8_t selected, int16_t y, const String& label) {
   bool active = index == selected;
   if (active) {
-    tft.fillRoundRect(25, y - 5, 190, 25, 5, COLOR_DARK);
-    tft.drawRoundRect(25, y - 5, 190, 25, 5, COLOR_CYAN);
+    tft.fillRoundRect(2, y - 8, 124, 11, 2, COLOR_DARK);
+    tft.drawRoundRect(2, y - 8, 124, 11, 2, COLOR_CYAN);
   }
   tft.setTextSize(1);
   tft.setTextColor(active ? COLOR_YELLOW : COLOR_WHITE, COLOR_BG);
-  tft.setCursor(34, y + 2);
+  tft.setCursor(5, y);
   tft.print(active ? "> " : "  ");
   String shown = label;
-  if (shown.length() > 23) shown = shown.substring(0, 23);
+  if (shown.length() > 19) shown = shown.substring(0, 19);
   tft.print(shown);
 }
 
@@ -469,15 +528,15 @@ void drawMenu() {
   tft.fillScreen(COLOR_BG);
   drawHeader("MENU");
   const char* items[] = {"CONFIGURAR WI-FI", "STATUS DA REDE", "VOLTAR"};
-  for (uint8_t i = 0; i < 3; i++) drawListItem(i, menuSelection, 83 + i * 34, items[i]);
+  for (uint8_t i = 0; i < 3; i++) drawListItem(i, menuSelection, 25 + i * 12, items[i]);
   drawFooter("BAIXO: AVANCAR  OK: ENTRAR");
 }
 
 void drawWifiScanning() {
   tft.fillScreen(COLOR_BG);
   drawHeader("WI-FI");
-  centeredText("PROCURANDO REDES", 91, 1, COLOR_WHITE);
-  centeredText("AGUARDE...", 119, 2, COLOR_YELLOW);
+  centeredText("PROCURANDO REDES", 29, 1, COLOR_WHITE);
+  centeredText("AGUARDE...", 43, 1, COLOR_YELLOW);
   drawFooter("BUSCANDO SINAIS");
 }
 
@@ -492,7 +551,7 @@ void drawWifiList() {
     uint8_t index = first + row;
     String label = index == networkCount ? "VOLTAR" : String(networkNames[index]);
     if (index < networkCount) label += "  " + String(networkRssi[index]) + "dBm";
-    drawListItem(index, networkSelection, 70 + row * 31, label);
+    drawListItem(index, networkSelection, 25 + row * 12, label);
   }
   drawFooter("BAIXO: AVANCAR  OK: SELECIONAR");
 }
@@ -502,12 +561,12 @@ void drawPassword() {
   drawHeader("SENHA WI-FI");
   String shownSsid = selectedSsid;
   if (shownSsid.length() > 23) shownSsid = shownSsid.substring(0, 23);
-  centeredText(shownSsid, 57, 1, COLOR_WHITE);
+  centeredText(shownSsid, 22, 1, COLOR_WHITE);
 
   String masked;
   uint8_t start = enteredPassword.length() > 18 ? enteredPassword.length() - 18 : 0;
   for (uint8_t i = start; i < enteredPassword.length(); i++) masked += '*';
-  centeredText(masked.length() ? masked : "(VAZIA)", 79, 2, COLOR_GREEN);
+  centeredText(masked.length() ? masked : "(VAZIA)", 32, 1, COLOR_GREEN);
 
   String selected;
   if (keyboardSelection < KEYBOARD_CHAR_COUNT) selected = String(KEYBOARD_ITEMS[keyboardSelection]);
@@ -515,16 +574,16 @@ void drawPassword() {
   else if (keyboardSelection == KEY_ACTION_CONNECT) selected = "CONECTAR";
   else selected = "VOLTAR";
 
-  tft.drawRoundRect(47, 111, 146, 43, 7, COLOR_CYAN);
-  centeredText(selected, 126, 2, COLOR_YELLOW);
+  tft.drawRoundRect(18, 36, 92, 12, 2, COLOR_CYAN);
+  centeredText(selected, 45, 1, COLOR_YELLOW);
   drawFooter("BAIXO: PROXIMO  OK: ESCOLHER");
 }
 
 void drawConnecting() {
   tft.fillScreen(COLOR_BG);
   drawHeader("WI-FI");
-  centeredText("CONECTANDO...", 91, 2, COLOR_YELLOW);
-  centeredText(selectedSsid, 126, 1, COLOR_WHITE);
+  centeredText("CONECTANDO...", 30, 1, COLOR_YELLOW);
+  centeredText(selectedSsid, 42, 1, COLOR_WHITE);
   drawFooter("AGUARDE");
 }
 
@@ -532,13 +591,12 @@ void drawWifiStatus() {
   tft.fillScreen(COLOR_BG);
   drawHeader("STATUS WI-FI");
   if (WiFi.status() == WL_CONNECTED) {
-    centeredText("CONECTADO", 75, 2, COLOR_GREEN);
-    centeredText(WiFi.SSID(), 111, 1, COLOR_WHITE);
-    centeredText(WiFi.localIP().toString(), 139, 1, COLOR_CYAN);
-    centeredText(String(WiFi.RSSI()) + " dBm", 163, 1, COLOR_GREY);
+    centeredText("CONECTADO", 27, 1, COLOR_GREEN);
+    centeredText(WiFi.SSID(), 37, 1, COLOR_WHITE);
+    centeredText(WiFi.localIP().toString(), 47, 1, COLOR_CYAN);
   } else {
-    centeredText("DESCONECTADO", 91, 2, COLOR_RED);
-    centeredText(lastWifiMessage, 126, 1, COLOR_GREY);
+    centeredText("DESCONECTADO", 30, 1, COLOR_RED);
+    centeredText(lastWifiMessage, 42, 1, COLOR_GREY);
   }
   drawFooter("OK: VOLTAR");
 }
@@ -553,6 +611,7 @@ void drawCurrentScreen() {
     case Screen::WIFI_CONNECTING: drawConnecting(); break;
     case Screen::WIFI_STATUS: drawWifiStatus(); break;
   }
+  tft.sendBuffer();
   screenNeedsDraw = false;
 }
 
@@ -698,7 +757,7 @@ void setup() {
   pinMode(TOUCH_CONFIRM, INPUT);
 
   Serial.begin(115200); // RX recebe o Arduino; nao imprimir diagnosticos nesta UART.
-  SPI.begin();
+  Wire.begin(D2, D1); // SDA, SCL
   tft.begin();
   tft.setRotation(0);
   tft.fillScreen(COLOR_BG);
@@ -750,5 +809,6 @@ void loop() {
     drawCurrentScreen();
   }
 
+  if (screenNeedsDraw == false && currentScreen == Screen::HOME) { /* tela atualizada no ciclo de desenho */ }
   yield();
 }
