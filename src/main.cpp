@@ -37,6 +37,16 @@ U8G2_SH1106_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);
 #endif
 
+// Identificadores de cor logica: OLED monocromatico (1=aceso, 0=apagado).
+constexpr uint16_t COLOR_BG = 0;
+constexpr uint16_t COLOR_WHITE = 1;
+constexpr uint16_t COLOR_CYAN = 1;
+constexpr uint16_t COLOR_GREEN = 1;
+constexpr uint16_t COLOR_YELLOW = 1;
+constexpr uint16_t COLOR_RED = 1;
+constexpr uint16_t COLOR_GREY = 1;
+constexpr uint16_t COLOR_DARK = 1;
+
 // Adaptador pequeno para preservar a API grafica usada pelo firmware anterior.
 class OledDisplay : public Print {
 public:
@@ -91,16 +101,6 @@ private:
   uint8_t textSize = 1;
 };
 OledDisplay tft;
-
-// Identificadores de cor logica: OLED monocromatico (1=aceso, 0=apagado).
-constexpr uint16_t COLOR_BG = 0;
-constexpr uint16_t COLOR_WHITE = 1;
-constexpr uint16_t COLOR_CYAN = 1;
-constexpr uint16_t COLOR_GREEN = 1;
-constexpr uint16_t COLOR_YELLOW = 1;
-constexpr uint16_t COLOR_RED = 1;
-constexpr uint16_t COLOR_GREY = 1;
-constexpr uint16_t COLOR_DARK = 1;
 
 // Dados recebidos do Arduino: deltas 1A,2A,1B,2B,3B e correntes 1A,2A,1B,2B,3B.
 const char* const CHANNEL_NAMES[5] = {"1A", "2A", "1B", "2B", "3B"};
@@ -471,10 +471,9 @@ void drawHomeStatic() {
   tft.setCursor(43, 23); tft.print("CICLOS");
   tft.setCursor(91, 23); tft.print("A");
   for (uint8_t i = 0; i < 5; i++) {
-    int16_t y = 31 + i * 5;
+    int16_t y = 29 + i * 7;
     tft.drawFastHLine(2, y + 1, 124, COLOR_DARK);
   }
-  drawFooter("OK: MENU");
   screenNeedsDraw = false;
   lastDisplayMs = 0;
 }
@@ -486,7 +485,7 @@ void drawChannelRow(uint8_t i) {
   snprintf(countText, sizeof(countText), "%lu", (unsigned long)cycleCount[i]);
   snprintf(currentText, sizeof(currentText), "%.1f", currentA[i]);
 
-  tft.fillRect(2, y - 4, 124, 6, COLOR_BG);
+  tft.fillRect(2, y - 7, 124, 8, COLOR_BG);
   tft.setTextSize(1);
   tft.setTextColor(COLOR_WHITE, COLOR_BG);
   tft.setCursor(3, y);
@@ -528,7 +527,7 @@ void drawMenu() {
   tft.fillScreen(COLOR_BG);
   drawHeader("MENU");
   const char* items[] = {"CONFIGURAR WI-FI", "STATUS DA REDE", "VOLTAR"};
-  for (uint8_t i = 0; i < 3; i++) drawListItem(i, menuSelection, 25 + i * 12, items[i]);
+  for (uint8_t i = 0; i < 3; i++) drawListItem(i, menuSelection, 23 + i * 12, items[i]);
   drawFooter("BAIXO: AVANCAR  OK: ENTRAR");
 }
 
@@ -547,7 +546,7 @@ void drawWifiList() {
   if (networkCount == 0) centeredText("NENHUMA REDE", 83, 1, COLOR_YELLOW);
 
   uint8_t first = networkSelection > 2 ? networkSelection - 2 : 0;
-  for (uint8_t row = 0; row < 4 && first + row < total; row++) {
+  for (uint8_t row = 0; row < 3 && first + row < total; row++) {
     uint8_t index = first + row;
     String label = index == networkCount ? "VOLTAR" : String(networkNames[index]);
     if (index < networkCount) label += "  " + String(networkRssi[index]) + "dBm";
