@@ -106,7 +106,7 @@ private:
 OledDisplay tft;
 
 #ifndef DASHBOARD_SERVER_URL
-  #define DASHBOARD_SERVER_URL "http://192.168.1.100:5000/api/telemetry"
+  #define DASHBOARD_SERVER_URL "http://192.168.100.170:5000/api/telemetry"
 #endif
 
 // Dados recebidos do Arduino: deltas 1A,2A,1B,2B,3B e correntes 1A,2A,1B,2B,3B.
