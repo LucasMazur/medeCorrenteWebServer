@@ -65,7 +65,8 @@ public:
   }
   void setTextSize(uint8_t size) {
     textSize = size;
-    oled.setFont(size > 1 ? u8g2_font_6x12_tf : u8g2_font_5x8_tf);
+    if (size >= 3) oled.setFont(u8g2_font_logisoso18_tn);
+    else oled.setFont(size > 1 ? u8g2_font_6x12_tf : u8g2_font_5x8_tf);
   }
   void setTextColor(uint16_t color, uint16_t = 0) { oled.setDrawColor(color == COLOR_BG ? 0 : 1); }
   void setCursor(int16_t x, int16_t y) { cursorX = x; cursorY = y; }
@@ -105,6 +106,9 @@ OledDisplay tft;
 
 // Dados recebidos do Arduino: deltas 1A,2A,1B,2B,3B e correntes 1A,2A,1B,2B,3B.
 const char* const CHANNEL_NAMES[5] = {"1A", "2A", "1B", "2B", "3B"};
+// Ordem de navegacao solicitada na tela: 1B, 2B, 3B, 1A, 2A.
+const uint8_t HOME_CHANNEL_ORDER[5] = {2, 3, 4, 0, 1};
+uint8_t homeChannelSelection = 0;
 uint32_t cycleCount[5] = {0, 0, 0, 0, 0};
 float currentA[5] = {0, 0, 0, 0, 0};
 
@@ -466,47 +470,56 @@ void drawFooter(const char* text) {
 void drawHomeStatic() {
   tft.fillScreen(COLOR_BG);
   drawHeader("MEDICAO");
-  tft.setTextSize(1);
-  tft.setTextColor(COLOR_GREY, COLOR_BG);
-  tft.setCursor(3, 23); tft.print("CANAL");
-  tft.setCursor(43, 23); tft.print("CICLOS");
-  tft.setCursor(91, 23); tft.print("A");
-  for (uint8_t i = 0; i < 5; i++) {
-    int16_t y = 29 + i * 7;
-    tft.drawFastHLine(2, y + 1, 124, COLOR_DARK);
-  }
   screenNeedsDraw = false;
   lastDisplayMs = 0;
 }
 
-void drawChannelRow(uint8_t i) {
-  int16_t y = 31 + i * 5;
-  char countText[12];
-  char currentText[12];
-  snprintf(countText, sizeof(countText), "%lu", (unsigned long)cycleCount[i]);
-  snprintf(currentText, sizeof(currentText), "%.1f", currentA[i]);
-
-  tft.fillRect(2, y - 7, 124, 8, COLOR_BG);
-  tft.setTextSize(1);
-  tft.setTextColor(COLOR_WHITE, COLOR_BG);
-  tft.setCursor(3, y);
-  tft.print(CHANNEL_NAMES[i]);
-
-  tft.setTextColor(COLOR_YELLOW, COLOR_BG);
-  tft.setCursor(43, y);
-  tft.print(countText);
-
-  tft.setTextColor(COLOR_GREEN, COLOR_BG);
-  tft.setCursor(94, y);
-  tft.print(currentText);
-}
-
 void drawHome() {
   if (screenNeedsDraw) drawHomeStatic();
-  for (uint8_t i = 0; i < 5; i++) drawChannelRow(i);
 
-  // Indicador de Wi-Fi no cabecalho; evita sobrepor a quinta linha de medicao.
+  const uint8_t channel = HOME_CHANNEL_ORDER[homeChannelSelection];
+  char countText[14];
+  char currentText[16];
+  snprintf(countText, sizeof(countText), "%lu", (unsigned long)cycleCount[channel]);
+  snprintf(currentText, sizeof(currentText), "%.2f A", currentA[channel]);
+
+  // Identificacao do canal em destaque.
+  tft.setTextSize(2);
+  tft.setTextColor(COLOR_CYAN, COLOR_BG);
+  tft.setCursor(4, 30);
+  tft.print(CHANNEL_NAMES[channel]);
+
+  // Contagem em fonte grande, sem comprimir os cinco canais na mesma tela.
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_GREY, COLOR_BG);
+  tft.setCursor(4, 39);
+  tft.print("CICLOS");
+
+  tft.setTextSize(3);
+  tft.setTextColor(COLOR_YELLOW, COLOR_BG);
+  int16_t countWidth = 0;
+  int16_t y1 = 0;
+  uint16_t textWidth = 0, textHeight = 0;
+  tft.getTextBounds(countText, 0, 0, &countWidth, &y1, &textWidth, &textHeight);
+  uint8_t countFontSize = strlen(countText) > 8 ? 2 : 3;
+  tft.setTextSize(countFontSize);
+  tft.setCursor(4, 55);
+  tft.print(countText);
+
+  // Corrente com leitura destacada na parte inferior direita.
+  tft.setTextSize(2);
+  tft.setTextColor(COLOR_GREEN, COLOR_BG);
+  tft.setCursor(76, 61);
+  tft.print(currentText);
+
+  // Indicador de rede e posicao no conjunto de canais.
   tft.fillCircle(122, 7, 3, WiFi.status() == WL_CONNECTED ? COLOR_GREEN : COLOR_GREY);
+  tft.setTextSize(1);
+  tft.setTextColor(COLOR_GREY, COLOR_BG);
+  char position[8];
+  snprintf(position, sizeof(position), "%u/5", homeChannelSelection + 1);
+  tft.setCursor(104, 14);
+  tft.print(position);
 }
 
 void drawListItem(uint8_t index, uint8_t selected, int16_t y, const String& label) {
@@ -576,7 +589,7 @@ void drawPassword() {
 
   tft.drawRoundRect(18, 36, 92, 12, 2, COLOR_CYAN);
   centeredText(selected, 45, 1, COLOR_YELLOW);
-  drawFooter("BAIXO: PROXIMO  OK: ESCOLHER");
+  drawFooter("OK: LETRA  SEGURE OK: CONECTAR");
 }
 
 void drawConnecting() {
@@ -639,6 +652,8 @@ void handleShortPress(uint8_t button) {
   if (button == 0) { // BAIXO
     switch (currentScreen) {
       case Screen::HOME:
+        homeChannelSelection = (homeChannelSelection + 1) % 5;
+        screenNeedsDraw = true;
         break;
       case Screen::MENU:
         menuSelection = (menuSelection + 1) % 3;
@@ -713,6 +728,12 @@ void handleShortPress(uint8_t button) {
 }
 
 void handleLongPress(uint8_t button) {
+  // Segurar CONFIRMAR na tela de senha conclui a digitacao e inicia a conexao.
+  if (button == 1 && currentScreen == Screen::WIFI_PASSWORD) {
+    beginWifiConnection(selectedSsid.c_str(), enteredPassword.c_str());
+    return;
+  }
+
   // Pressionar BAIXO por mais tempo na tela inicial abre o menu rapidamente.
   if (button == 0 && currentScreen == Screen::HOME) {
     currentScreen = Screen::MENU;
