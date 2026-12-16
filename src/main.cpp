@@ -27,6 +27,13 @@
 // UART RX (GPIO3) permanece reservado para o Arduino.
 constexpr uint8_t TOUCH_DOWN = D5;
 constexpr uint8_t TOUCH_CONFIRM = D6;
+#ifndef STOP_OUTPUT_PIN
+  #define STOP_OUTPUT_PIN D0 // GPIO16, livre no hardware atual
+#endif
+#ifndef STOP_OUTPUT_ACTIVE_LEVEL
+  #define STOP_OUTPUT_ACTIVE_LEVEL HIGH
+#endif
+constexpr uint32_t STOP_PULSE_MS = 1000UL;
 constexpr uint8_t TOUCH_ACTIVE_LEVEL = HIGH;
 constexpr uint16_t TOUCH_DEBOUNCE_MS = 35;
 
@@ -124,6 +131,8 @@ bool serialOverflow = false;
 unsigned long lastDataMs = 0;
 unsigned long lastPersistMs = 0;
 unsigned long lastDisplayMs = 0;
+unsigned long stopOutputOffAt = 0;
+bool stopOutputActive = false;
 bool testActive = false;
 const unsigned long TEST_TIMEOUT_MS = 20UL * 60UL * 1000UL;
 const unsigned long PERSIST_INTERVAL_MS = 30000UL;
@@ -161,7 +170,7 @@ constexpr uint8_t KEY_ITEM_COUNT = KEYBOARD_CHAR_COUNT + 3;
 uint8_t keyboardSelection = 0;
 
 enum class Screen : uint8_t {
-  HOME, MENU, WIFI_SCANNING, WIFI_LIST, WIFI_PASSWORD, WIFI_CONNECTING, WIFI_STATUS
+  HOME, MENU, STOP_CONFIRM, STOP_PULSE, WIFI_SCANNING, WIFI_LIST, WIFI_PASSWORD, WIFI_CONNECTING, WIFI_STATUS
 };
 Screen currentScreen = Screen::HOME;
 uint8_t menuSelection = 0;
@@ -184,6 +193,21 @@ bool otaStarted = false;
 bool timeConfigured = false;
 
 void centeredText(const String& text, int16_t y, uint8_t size, uint16_t color);
+
+void triggerStopOutput() {
+  digitalWrite(STOP_OUTPUT_PIN, STOP_OUTPUT_ACTIVE_LEVEL);
+  stopOutputActive = true;
+  stopOutputOffAt = millis() + STOP_PULSE_MS;
+  currentScreen = Screen::STOP_PULSE;
+  screenNeedsDraw = true;
+}
+
+void serviceStopOutput() {
+  if (stopOutputActive && (int32_t)(millis() - stopOutputOffAt) >= 0) {
+    digitalWrite(STOP_OUTPUT_PIN, STOP_OUTPUT_ACTIVE_LEVEL == HIGH ? LOW : HIGH);
+    stopOutputActive = false;
+  }
+}
 
 void sendTelemetryToServer(bool resetEvent = false) {
   if (WiFi.status() != WL_CONNECTED) return;
@@ -571,9 +595,25 @@ void drawListItem(uint8_t index, uint8_t selected, int16_t y, const String& labe
 void drawMenu() {
   tft.fillScreen(COLOR_BG);
   drawHeader("MENU");
-  const char* items[] = {"CONFIGURAR WI-FI", "STATUS DA REDE", "VOLTAR"};
-  for (uint8_t i = 0; i < 3; i++) drawListItem(i, menuSelection, 23 + i * 12, items[i]);
+  const char* items[] = {"PARAR ENSAIO", "CONFIGURAR WI-FI", "STATUS DA REDE", "VOLTAR"};
+  for (uint8_t i = 0; i < 4; i++) drawListItem(i, menuSelection, 23 + i * 10, items[i]);
   drawFooter("BAIXO: AVANCAR  OK: ENTRAR");
+}
+
+void drawStopConfirm() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("CONFIRMAR PARADA");
+  centeredText("ACIONAR PARADA", 30, 1, COLOR_YELLOW);
+  centeredText("DO EQUIPAMENTO?", 42, 1, COLOR_WHITE);
+  drawFooter("OK: CONFIRMAR  BAIXO: CANCELAR");
+}
+
+void drawStopPulse() {
+  tft.fillScreen(COLOR_BG);
+  drawHeader("PARADA");
+  centeredText("COMANDO ENVIADO", 29, 1, COLOR_GREEN);
+  centeredText("AO EQUIPAMENTO", 41, 1, COLOR_WHITE);
+  drawFooter("OK: VOLTAR AO MENU");
 }
 
 void drawWifiScanning() {
@@ -649,6 +689,8 @@ void drawCurrentScreen() {
   switch (currentScreen) {
     case Screen::HOME: drawHome(); break;
     case Screen::MENU: drawMenu(); break;
+    case Screen::STOP_CONFIRM: drawStopConfirm(); break;
+    case Screen::STOP_PULSE: drawStopPulse(); break;
     case Screen::WIFI_SCANNING: drawWifiScanning(); break;
     case Screen::WIFI_LIST: drawWifiList(); break;
     case Screen::WIFI_PASSWORD: drawPassword(); break;
@@ -665,6 +707,8 @@ void drawCurrentScreen() {
 void goBack() {
   if (currentScreen == Screen::MENU) {
     currentScreen = Screen::HOME;
+  } else if (currentScreen == Screen::STOP_CONFIRM || currentScreen == Screen::STOP_PULSE) {
+    currentScreen = Screen::MENU;
   } else if (currentScreen == Screen::WIFI_LIST) {
     currentScreen = Screen::MENU;
     menuSelection = 0;
@@ -687,8 +731,11 @@ void handleShortPress(uint8_t button) {
         screenNeedsDraw = true;
         break;
       case Screen::MENU:
-        menuSelection = (menuSelection + 1) % 3;
+        menuSelection = (menuSelection + 1) % 4;
         screenNeedsDraw = true;
+        break;
+      case Screen::STOP_CONFIRM:
+        goBack();
         break;
       case Screen::WIFI_LIST:
         networkSelection = (networkSelection + 1) % (networkCount + 1);
@@ -714,13 +761,24 @@ void handleShortPress(uint8_t button) {
 
     case Screen::MENU:
       if (menuSelection == 0) {
-        beginWifiScan();
+        currentScreen = Screen::STOP_CONFIRM;
+        screenNeedsDraw = true;
       } else if (menuSelection == 1) {
+        beginWifiScan();
+      } else if (menuSelection == 2) {
         currentScreen = Screen::WIFI_STATUS;
         screenNeedsDraw = true;
       } else {
         goBack();
       }
+      break;
+
+    case Screen::STOP_CONFIRM:
+      triggerStopOutput();
+      break;
+
+    case Screen::STOP_PULSE:
+      goBack();
       break;
 
     case Screen::WIFI_LIST:
@@ -805,6 +863,8 @@ void serviceButtons() {
 // Inicializacao e loop
 // ---------------------------------------------------------------------------
 void setup() {
+  digitalWrite(STOP_OUTPUT_PIN, STOP_OUTPUT_ACTIVE_LEVEL == HIGH ? LOW : HIGH);
+  pinMode(STOP_OUTPUT_PIN, OUTPUT);
   pinMode(TOUCH_DOWN, INPUT);
   pinMode(TOUCH_CONFIRM, INPUT);
 
@@ -838,6 +898,7 @@ void setup() {
 
 void loop() {
   serviceSerial();
+  serviceStopOutput();
   serviceButtons();
   serviceWifi();
 
