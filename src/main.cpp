@@ -70,8 +70,8 @@ public:
   void setTextColor(uint16_t color, uint16_t = 0) { oled.setDrawColor(color == COLOR_BG ? 0 : 1); }
   void setCursor(int16_t x, int16_t y) { cursorX = x; cursorY = y; }
   size_t write(uint8_t ch) override {
-    if (ch == '\\n') { cursorX = 0; cursorY += textSize > 1 ? 12 : 8; return 1; }
-    if (ch == '\\r') return 1;
+    if (ch == '\n') { cursorX = 0; cursorY += textSize > 1 ? 12 : 8; return 1; }
+    if (ch == '\r') return 1;
     uint16_t glyphWidth = oled.getGlyphWidth(ch);
     oled.drawGlyph(cursorX, cursorY, ch);
     cursorX += glyphWidth;
