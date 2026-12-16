@@ -115,6 +115,9 @@ OledDisplay tft;
 #ifndef DASHBOARD_SERVER_URL
   #define DASHBOARD_SERVER_URL "http://192.168.100.170:5000/api/telemetry"
 #endif
+#ifndef DASHBOARD_STOP_URL
+  #define DASHBOARD_STOP_URL "http://192.168.100.170:5000/api/test/pause"
+#endif
 
 // Dados recebidos do Arduino: deltas 1A,2A,1B,2B,3B e correntes 1A,2A,1B,2B,3B.
 const char* const CHANNEL_NAMES[5] = {"1A", "2A", "1B", "2B", "3B"};
@@ -194,10 +197,23 @@ bool timeConfigured = false;
 
 void centeredText(const String& text, int16_t y, uint8_t size, uint16_t color);
 
+void notifyServerStop() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(500);
+  if (!http.begin(client, DASHBOARD_STOP_URL)) return;
+  http.addHeader("Content-Type", "application/json");
+  const char payload[] = R"({"source":"oled"})";
+  http.POST((uint8_t*)payload, sizeof(payload)-1);
+  http.end();
+}
+
 void triggerStopOutput() {
   digitalWrite(STOP_OUTPUT_PIN, STOP_OUTPUT_ACTIVE_LEVEL);
   stopOutputActive = true;
   stopOutputOffAt = millis() + STOP_PULSE_MS;
+  notifyServerStop();
   currentScreen = Screen::STOP_PULSE;
   screenNeedsDraw = true;
 }
