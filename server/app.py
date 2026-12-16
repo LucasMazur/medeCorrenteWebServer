@@ -15,8 +15,10 @@ app.json.ensure_ascii=False
 
 def connect():
     DB.parent.mkdir(parents=True,exist_ok=True)
-    c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON"); return c
+    c=sqlite3.connect(DB,timeout=10)
+    c.row_factory=sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    return c
 
 @contextmanager
 def db_session():
@@ -33,103 +35,198 @@ def db_session():
 def init():
     with db_session() as c:
         c.executescript("""
-        CREATE TABLE IF NOT EXISTS tests(id INTEGER PRIMARY KEY,name TEXT NOT NULL,switch_type TEXT NOT NULL,product_line TEXT NOT NULL,started_at REAL NOT NULL,ended_at REAL,status TEXT NOT NULL DEFAULT 'running');
-        CREATE TABLE IF NOT EXISTS channel_state(test_id INTEGER NOT NULL REFERENCES tests(id),channel TEXT NOT NULL,cycles INTEGER NOT NULL DEFAULT 0,current_a REAL NOT NULL DEFAULT 0,last_event_at REAL,PRIMARY KEY(test_id,channel));
-        CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,test_id INTEGER NOT NULL REFERENCES tests(id),channel TEXT NOT NULL,cycle_number INTEGER NOT NULL,received_at REAL NOT NULL,interval_s REAL);
+        CREATE TABLE IF NOT EXISTS tests(
+            id INTEGER PRIMARY KEY,name TEXT NOT NULL,switch_type TEXT NOT NULL,
+            product_line TEXT NOT NULL,started_at REAL NOT NULL,ended_at REAL,
+            status TEXT NOT NULL DEFAULT 'running',paused_at REAL,
+            paused_seconds REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS channel_state(
+            test_id INTEGER NOT NULL REFERENCES tests(id),channel TEXT NOT NULL,
+            cycles INTEGER NOT NULL DEFAULT 0,current_a REAL NOT NULL DEFAULT 0,
+            last_event_at REAL,PRIMARY KEY(test_id,channel)
+        );
+        CREATE TABLE IF NOT EXISTS events(
+            id INTEGER PRIMARY KEY,test_id INTEGER NOT NULL REFERENCES tests(id),
+            channel TEXT NOT NULL,cycle_number INTEGER NOT NULL,
+            received_at REAL NOT NULL,interval_s REAL
+        );
+        CREATE TABLE IF NOT EXISTS execution_events(
+            id INTEGER PRIMARY KEY,test_id INTEGER NOT NULL REFERENCES tests(id),
+            event TEXT NOT NULL,occurred_at REAL NOT NULL,
+            source TEXT NOT NULL DEFAULT 'dashboard'
+        );
         CREATE INDEX IF NOT EXISTS idx_events ON events(test_id,channel,id);
+        CREATE INDEX IF NOT EXISTS idx_execution_events ON execution_events(test_id,id);
         """)
+        columns={row["name"] for row in c.execute("PRAGMA table_info(tests)").fetchall()}
+        if "paused_at" not in columns:
+            c.execute("ALTER TABLE tests ADD COLUMN paused_at REAL")
+        if "paused_seconds" not in columns:
+            c.execute("ALTER TABLE tests ADD COLUMN paused_seconds REAL NOT NULL DEFAULT 0")
 
 def active(c):
     return c.execute("SELECT * FROM tests WHERE status='running' ORDER BY id DESC LIMIT 1").fetchone()
 
+def current_test(c):
+    return c.execute("SELECT * FROM tests WHERE status IN ('running','paused') ORDER BY id DESC LIMIT 1").fetchone()
+
 def stats(c,tid,ch):
     rows=c.execute("SELECT interval_s FROM events WHERE test_id=? AND channel=? AND interval_s>0 ORDER BY id DESC LIMIT 30",(tid,ch)).fetchall()
     vals=[float(r[0]) for r in rows]
-    if not vals:return None,None,0
-    avg=statistics.mean(vals); sd=statistics.pstdev(vals) if len(vals)>1 else 0
+    if not vals:
+        return None,None,0
+    avg=statistics.mean(vals)
+    sd=statistics.pstdev(vals) if len(vals)>1 else 0
     return avg,max(avg*1.5,avg+3*sd),len(vals)
 
 def snapshot(c,t,now=None):
-    now=now or time.time(); result={}
+    now=now or time.time()
+    result={}
     for ch in CHANNELS:
         s=c.execute("SELECT * FROM channel_state WHERE test_id=? AND channel=?",(t["id"],ch)).fetchone()
         avg,limit,n=stats(c,t["id"],ch)
         cycles=int(s["cycles"]) if s else 0
         since=max(0,now-s["last_event_at"]) if s and s["last_event_at"] else None
-        alert=bool(cycles and n>=3 and limit and since is not None and since>limit and cycles<TARGET)
+        alert=bool(t["status"]=="running" and cycles and n>=3 and limit and since is not None and since>limit and cycles<TARGET)
         result[ch]={"cycles":cycles,"current_a":float(s["current_a"]) if s else 0,"average_interval_s":avg,"threshold_s":limit,"interval_samples":n,"seconds_since_last_cycle":since,"eta_seconds":(TARGET-cycles)*avg if avg and cycles<TARGET else (0 if cycles>=TARGET else None),"alert":alert,"complete":cycles>=TARGET}
-    start=t["started_at"]; end=t["ended_at"] or now
+    start=t["started_at"]
+    end=t["ended_at"] or (t["paused_at"] if t["status"]=="paused" and t["paused_at"] else now)
+    elapsed=max(0,end-start-float(t["paused_seconds"] or 0))
     unfinished=[v for v in result.values() if not v["complete"]]
     etas=[v["eta_seconds"] for v in unfinished if v["eta_seconds"] is not None]
-    return {"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"started_at":datetime.fromtimestamp(start).astimezone().isoformat(timespec="seconds"),"duration_seconds":max(0,end-start),"eta_seconds":max(etas) if unfinished and etas else (0 if not unfinished else None),"target_cycles":TARGET,"channels":result,"alerts":[ch for ch,v in result.items() if v["alert"]]}
+    return {"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"started_at":datetime.fromtimestamp(start).astimezone().isoformat(timespec="seconds"),"duration_seconds":elapsed,"eta_seconds":max(etas) if unfinished and etas else (0 if not unfinished else None),"target_cycles":TARGET,"channels":result,"alerts":[ch for ch,v in result.items() if v["alert"]]}
 
 @app.get("/")
-def home(): return render_template("dashboard.html")
+def home():
+    return render_template("dashboard.html")
 
 @app.get("/api/state")
 def state():
     with db_session() as c:
-        t=active(c)
-        return jsonify({"running":bool(t),"test":snapshot(c,t) if t else None})
+        t=current_test(c)
+        return jsonify({"running":bool(t and t["status"]=="running"),"paused":bool(t and t["status"]=="paused"),"test":snapshot(c,t) if t else None})
 
 @app.post("/api/test/start")
 def start():
     p=request.get_json(silent=True) or {}
-    name=str(p.get("name","")).strip(); typ=str(p.get("switch_type","")).strip(); line=str(p.get("product_line","")).strip()
-    if not all((name,typ,line)):return jsonify(error="Informe nome do ensaio, tipo de interruptor e linha."),400
-    with LOCK,connect() as c:
-        if active(c):return jsonify(error="Já existe um ensaio em andamento."),409
-        cur=c.execute("INSERT INTO tests(name,switch_type,product_line,started_at,status) VALUES(?,?,?,?, 'running')",(name,typ,line,time.time()))
+    name=str(p.get("name","")).strip()
+    typ=str(p.get("switch_type","")).strip()
+    line=str(p.get("product_line","")).strip()
+    if not all((name,typ,line)):
+        return jsonify(error="Informe nome do ensaio, tipo de interruptor e linha."),400
+    with LOCK,db_session() as c:
+        if current_test(c):
+            return jsonify(error="Já existe um ensaio em andamento ou pausado."),409
+        now=time.time()
+        cur=c.execute("INSERT INTO tests(name,switch_type,product_line,started_at,status) VALUES(?,?,?,?, 'running')",(name,typ,line,now))
         c.executemany("INSERT INTO channel_state(test_id,channel) VALUES(?,?)",[(cur.lastrowid,ch) for ch in CHANNELS])
+        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(cur.lastrowid,"started",now,"dashboard"))
         return jsonify(ok=True)
+
+@app.post("/api/test/pause")
+def pause():
+    p=request.get_json(silent=True) or {}
+    source=str(p.get("source","device"))[:32]
+    with LOCK,db_session() as c:
+        t=active(c)
+        if not t:
+            return jsonify(error="Não há ensaio em andamento para pausar."),404
+        now=time.time()
+        c.execute("UPDATE tests SET status='paused',paused_at=? WHERE id=?",(now,t["id"]))
+        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"paused",now,source))
+        return jsonify(ok=True,status="paused")
+
+@app.post("/api/test/resume")
+def resume():
+    p=request.get_json(silent=True) or {}
+    source=str(p.get("source","dashboard"))[:32]
+    with LOCK,db_session() as c:
+        t=current_test(c)
+        if not t or t["status"]!="paused":
+            return jsonify(error="Não há ensaio pausado."),404
+        now=time.time()
+        paused_for=now-t["paused_at"] if t["paused_at"] else 0
+        c.execute("UPDATE tests SET status='running',paused_seconds=paused_seconds+?,paused_at=NULL WHERE id=?",(paused_for,t["id"]))
+        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"resumed",now,source))
+        return jsonify(ok=True,status="running")
 
 @app.post("/api/test/finish")
 def finish():
-    with LOCK,connect() as c:
-        t=active(c)
-        if not t:return jsonify(error="Não há ensaio em andamento."),404
-        c.execute("UPDATE tests SET status='finished',ended_at=? WHERE id=?",(time.time(),t["id"]))
+    with LOCK,db_session() as c:
+        t=current_test(c)
+        if not t:
+            return jsonify(error="Não há ensaio em andamento."),404
+        now=time.time()
+        if t["status"]=="paused" and t["paused_at"]:
+            c.execute("UPDATE tests SET paused_seconds=paused_seconds+?,paused_at=NULL WHERE id=?",(now-t["paused_at"],t["id"]))
+        c.execute("UPDATE tests SET status='finished',ended_at=? WHERE id=?",(now,t["id"]))
+        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"finished",now,"dashboard"))
         return jsonify(ok=True)
 
 @app.post("/api/telemetry")
 def telemetry():
     p=request.get_json(silent=True)
-    if not isinstance(p,dict):return jsonify(error="JSON inválido."),400
-    with LOCK,connect() as c:
-        t=active(c)
+    if not isinstance(p,dict):
+        return jsonify(error="JSON inválido."),400
+    with LOCK,db_session() as c:
+        t=current_test(c)
+        if p.get("event")=="stop":
+            if t and t["status"]=="running":
+                now=time.time()
+                c.execute("UPDATE tests SET status='paused',paused_at=? WHERE id=?",(now,t["id"]))
+                c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"paused",now,"oled"))
+            return jsonify(ok=True,paused=bool(t))
         if p.get("event")=="reset":
-            if t:c.execute("UPDATE tests SET status='finished',ended_at=? WHERE id=?",(time.time(),t["id"]))
+            if t:
+                now=time.time()
+                if t["status"]=="paused" and t["paused_at"]:
+                    c.execute("UPDATE tests SET paused_seconds=paused_seconds+?,paused_at=NULL WHERE id=?",(now-t["paused_at"],t["id"]))
+                c.execute("UPDATE tests SET status='finished',ended_at=? WHERE id=?",(now,t["id"]))
+                c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"finished",now,"arduino_reset"))
             return jsonify(ok=True,reset=True)
-        cycles=p.get("cycles"); currents=p.get("currents_a")
-        if not isinstance(cycles,dict) or not isinstance(currents,dict):return jsonify(error="JSON precisa conter cycles e currents_a."),400
-        if not t:return jsonify(ok=True,ignored=True,reason="Nenhum ensaio ativo")
+        cycles=p.get("cycles")
+        currents=p.get("currents_a")
+        if not isinstance(cycles,dict) or not isinstance(currents,dict):
+            return jsonify(error="JSON precisa conter cycles e currents_a."),400
+        if not t or t["status"]!="running":
+            return jsonify(ok=True,ignored=True,reason="Nenhum ensaio em execução")
         now=time.time()
         for ch in CHANNELS:
             try:
-                new=max(0,int(cycles[ch])); amps=float(currents[ch])
-                if not math.isfinite(amps):continue
-            except (KeyError,TypeError,ValueError,OverflowError):continue
+                new=max(0,int(cycles[ch]))
+                amps=float(currents[ch])
+                if not math.isfinite(amps):
+                    continue
+            except (KeyError,TypeError,ValueError,OverflowError):
+                continue
             old=c.execute("SELECT cycles,last_event_at FROM channel_state WHERE test_id=? AND channel=?",(t["id"],ch)).fetchone()
             last=old["last_event_at"]
             if new>old["cycles"]:
                 interval=(now-last)/(new-old["cycles"]) if last else None
-                c.execute("INSERT INTO events(test_id,channel,cycle_number,received_at,interval_s) VALUES(?,?,?,?,?)",(t["id"],ch,new,now,interval)); last=now
-            elif new<old["cycles"]:last=None
+                c.execute("INSERT INTO events(test_id,channel,cycle_number,received_at,interval_s) VALUES(?,?,?,?,?)",(t["id"],ch,new,now,interval))
+                last=now
+            elif new<old["cycles"]:
+                last=None
             c.execute("UPDATE channel_state SET cycles=?,current_a=?,last_event_at=? WHERE test_id=? AND channel=?",(new,amps,last,t["id"],ch))
         return jsonify(ok=True)
 
 @app.get("/api/tests")
 def history():
     with db_session() as c:
-        rows=c.execute("SELECT * FROM tests ORDER BY id DESC LIMIT 100").fetchall(); out=[]
+        rows=c.execute("SELECT * FROM tests ORDER BY id DESC LIMIT 100").fetchall()
+        out=[]
         for t in rows:
             states=c.execute("SELECT channel,cycles FROM channel_state WHERE test_id=?",(t["id"],)).fetchall()
             channel_results={}
             for row in states:
                 avg,limit,n=stats(c,t["id"],row["channel"])
                 channel_results[row["channel"]]={"cycles":row["cycles"],"average_interval_s":avg}
-            out.append({"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"started_at":datetime.fromtimestamp(t["started_at"]).astimezone().isoformat(timespec="seconds"),"duration_seconds":(t["ended_at"] or time.time())-t["started_at"],"channels":channel_results})
+            end=t["ended_at"] or (t["paused_at"] if t["status"]=="paused" and t["paused_at"] else time.time())
+            duration=max(0,end-t["started_at"]-float(t["paused_seconds"] or 0))
+            out.append({"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"started_at":datetime.fromtimestamp(t["started_at"]).astimezone().isoformat(timespec="seconds"),"duration_seconds":duration,"channels":channel_results})
         return jsonify(out)
 
 init()
-if __name__=="__main__":app.run(host="0.0.0.0",port=int(os.environ.get("PORT","5000")),threaded=True)
+if __name__=="__main__":
+    app.run(host="0.0.0.0",port=int(os.environ.get("PORT","5000")),threaded=True)
