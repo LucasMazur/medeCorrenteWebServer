@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
 #include <LittleFS.h>
 #include <EEPROM.h>
 #include <Wire.h>
@@ -104,6 +105,10 @@ private:
 };
 OledDisplay tft;
 
+#ifndef DASHBOARD_SERVER_URL
+  #define DASHBOARD_SERVER_URL "http://192.168.1.100:5000/api/telemetry"
+#endif
+
 // Dados recebidos do Arduino: deltas 1A,2A,1B,2B,3B e correntes 1A,2A,1B,2B,3B.
 const char* const CHANNEL_NAMES[5] = {"1A", "2A", "1B", "2B", "3B"};
 // Ordem de navegacao solicitada na tela: 1B, 2B, 3B, 1A, 2A.
@@ -179,6 +184,33 @@ bool otaStarted = false;
 bool timeConfigured = false;
 
 void centeredText(const String& text, int16_t y, uint8_t size, uint16_t color);
+
+void sendTelemetryToServer(bool resetEvent = false) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(350);
+  if (!http.begin(client, DASHBOARD_SERVER_URL)) return;
+  http.addHeader("Content-Type", "application/json");
+
+  char payload[420];
+  if (resetEvent) {
+    snprintf(payload, sizeof(payload), "{\\"device\\":\\"medidor-corrente\\",\\"event\\":\\"reset\\"}");
+  } else {
+    snprintf(payload, sizeof(payload),
+      "{\\"device\\":\\"medidor-corrente\\",\\"uptime_ms\\":%lu,"
+      "\\"cycles\\":{\\"1A\\":%lu,\\"2A\\":%lu,\\"1B\\":%lu,\\"2B\\":%lu,\\"3B\\":%lu},"
+      "\\"currents_a\\":{\\"1A\\":%.3f,\\"2A\\":%.3f,\\"1B\\":%.3f,\\"2B\\":%.3f,\\"3B\\":%.3f}}",
+      millis(),
+      (unsigned long)cycleCount[0], (unsigned long)cycleCount[1],
+      (unsigned long)cycleCount[2], (unsigned long)cycleCount[3],
+      (unsigned long)cycleCount[4],
+      currentA[0], currentA[1], currentA[2], currentA[3], currentA[4]);
+  }
+  http.POST((uint8_t*)payload, strlen(payload));
+  http.end();
+}
+
 
 // ---------------------------------------------------------------------------
 // Persistencia dos dados de medicao
@@ -261,6 +293,7 @@ void processSerialLine(char* line) {
   if (len == 0) return;
 
   if (strcmp(line, "RESET") == 0) {
+    sendTelemetryToServer(true);
     archiveTest();
     lastDataMs = millis();
     return;
@@ -287,6 +320,7 @@ void processSerialLine(char* line) {
 
   lastDataMs = millis();
   testActive = true;
+  sendTelemetryToServer(false);
   screenNeedsDraw = true;
 }
 
