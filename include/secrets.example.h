@@ -6,5 +6,5 @@
 // Nunca envie seu secrets.h real ao GitHub.
 #define OTA_PASSWORD "ALTERE_PARA_UMA_SENHA_FORTE"
 
-// Endereco do servidor local no computador. Substitua pelo IPv4 do PC.
-// Exemplo: #define DASHBOARD_SERVER_URL "http://192.168.1.20:5000/api/telemetry"
+// Servidor local do dashboard (PC: 192.168.100.170).
+#define DASHBOARD_SERVER_URL "http://192.168.100.170:5000/api/telemetry"
