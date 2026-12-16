@@ -6,3 +6,9 @@
 
 # Credenciais locais de Wi-Fi
 /include/secrets.h
+
+# Ambiente Python e banco local de ensaios
+.venv/
+__pycache__/
+*.pyc
+/data/ensaios.sqlite3
