@@ -39,12 +39,16 @@ def init():
             id INTEGER PRIMARY KEY,name TEXT NOT NULL,switch_type TEXT NOT NULL,
             product_line TEXT NOT NULL,started_at REAL NOT NULL,ended_at REAL,
             status TEXT NOT NULL DEFAULT 'running',paused_at REAL,
-            paused_seconds REAL NOT NULL DEFAULT 0
+            paused_seconds REAL NOT NULL DEFAULT 0,
+            operator TEXT NOT NULL DEFAULT '', classification TEXT NOT NULL DEFAULT 'Teste',
+            reference_type TEXT NOT NULL DEFAULT '', reference_code TEXT NOT NULL DEFAULT '',
+            rvp_code TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+            phase TEXT NOT NULL DEFAULT 'durability', initial_approved INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS channel_state(
             test_id INTEGER NOT NULL REFERENCES tests(id),channel TEXT NOT NULL,
             cycles INTEGER NOT NULL DEFAULT 0,current_a REAL NOT NULL DEFAULT 0,
-            last_event_at REAL,PRIMARY KEY(test_id,channel)
+            last_event_at REAL, active INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(test_id,channel)
         );
         CREATE TABLE IF NOT EXISTS events(
             id INTEGER PRIMARY KEY,test_id INTEGER NOT NULL REFERENCES tests(id),
@@ -56,6 +60,12 @@ def init():
             event TEXT NOT NULL,occurred_at REAL NOT NULL,
             source TEXT NOT NULL DEFAULT 'dashboard'
         );
+        CREATE TABLE IF NOT EXISTS thermal_records(
+            id INTEGER PRIMARY KEY,test_id INTEGER NOT NULL REFERENCES tests(id),
+            channel TEXT NOT NULL,terminal TEXT NOT NULL DEFAULT '', current_a REAL NOT NULL DEFAULT 0,
+            ambient_c REAL NOT NULL, terminal_c REAL NOT NULL, rise_c REAL NOT NULL,
+            approved INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '', recorded_at REAL NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_events ON events(test_id,channel,id);
         CREATE INDEX IF NOT EXISTS idx_execution_events ON execution_events(test_id,id);
         """)
@@ -64,6 +74,13 @@ def init():
             c.execute("ALTER TABLE tests ADD COLUMN paused_at REAL")
         if "paused_seconds" not in columns:
             c.execute("ALTER TABLE tests ADD COLUMN paused_seconds REAL NOT NULL DEFAULT 0")
+        additions={"operator":"TEXT NOT NULL DEFAULT ''","classification":"TEXT NOT NULL DEFAULT 'Teste'","reference_type":"TEXT NOT NULL DEFAULT ''","reference_code":"TEXT NOT NULL DEFAULT ''","rvp_code":"TEXT NOT NULL DEFAULT ''","notes":"TEXT NOT NULL DEFAULT ''","phase":"TEXT NOT NULL DEFAULT 'durability'","initial_approved":"INTEGER NOT NULL DEFAULT 0"}
+        for name,definition in additions.items():
+            if name not in columns:
+                c.execute(f"ALTER TABLE tests ADD COLUMN {name} {definition}")
+        channel_columns={row["name"] for row in c.execute("PRAGMA table_info(channel_state)").fetchall()}
+        if "active" not in channel_columns:
+            c.execute("ALTER TABLE channel_state ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
 
 def active(c):
     return c.execute("SELECT * FROM tests WHERE status='running' ORDER BY id DESC LIMIT 1").fetchone()
@@ -89,13 +106,13 @@ def snapshot(c,t,now=None):
         cycles=int(s["cycles"]) if s else 0
         since=max(0,now-s["last_event_at"]) if s and s["last_event_at"] else None
         alert=bool(t["status"]=="running" and cycles and n>=3 and limit and since is not None and since>limit and cycles<TARGET)
-        result[ch]={"cycles":cycles,"current_a":float(s["current_a"]) if s else 0,"average_interval_s":avg,"threshold_s":limit,"interval_samples":n,"seconds_since_last_cycle":since,"eta_seconds":(TARGET-cycles)*avg if avg and cycles<TARGET else (0 if cycles>=TARGET else None),"alert":alert,"complete":cycles>=TARGET}
+        result[ch]={"active":bool(s["active"]) if s else False,"cycles":cycles,"current_a":float(s["current_a"]) if s else 0,"average_interval_s":avg,"threshold_s":limit,"interval_samples":n,"seconds_since_last_cycle":since,"eta_seconds":(TARGET-cycles)*avg if avg and cycles<TARGET else (0 if cycles>=TARGET else None),"alert":alert,"complete":cycles>=TARGET}
     start=t["started_at"]
     end=t["ended_at"] or (t["paused_at"] if t["status"]=="paused" and t["paused_at"] else now)
     elapsed=max(0,end-start-float(t["paused_seconds"] or 0))
-    unfinished=[v for v in result.values() if not v["complete"]]
+    unfinished=[v for v in result.values() if v["active"] and not v["complete"]]
     etas=[v["eta_seconds"] for v in unfinished if v["eta_seconds"] is not None]
-    return {"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"started_at":datetime.fromtimestamp(start).astimezone().isoformat(timespec="seconds"),"duration_seconds":elapsed,"eta_seconds":max(etas) if unfinished and etas else (0 if not unfinished else None),"target_cycles":TARGET,"channels":result,"alerts":[ch for ch,v in result.items() if v["alert"]]}
+    return {"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"operator":t["operator"],"classification":t["classification"],"reference_type":t["reference_type"],"reference_code":t["reference_code"],"rvp_code":t["rvp_code"],"notes":t["notes"],"phase":t["phase"],"initial_approved":bool(t["initial_approved"]),"status":t["status"],"started_at":datetime.fromtimestamp(start).astimezone().isoformat(timespec="seconds"),"duration_seconds":elapsed,"eta_seconds":max(etas) if unfinished and etas else (0 if not unfinished else None),"target_cycles":TARGET,"channels":result,"alerts":[ch for ch,v in result.items() if v["alert"]]}
 
 @app.get("/")
 def home():
@@ -113,16 +130,73 @@ def start():
     name=str(p.get("name","")).strip()
     typ=str(p.get("switch_type","")).strip()
     line=str(p.get("product_line","")).strip()
-    if not all((name,typ,line)):
-        return jsonify(error="Informe nome do ensaio, tipo de interruptor e linha."),400
+    operator=str(p.get("operator","")).strip()
+    classification=str(p.get("classification","Teste")).strip()
+    reference_type=str(p.get("reference_type","")).strip()
+    reference_code=str(p.get("reference_code","")).strip()
+    rvp_code=str(p.get("rvp_code","")).strip()
+    notes=str(p.get("notes","")).strip()
+    selected=p.get("channels",list(CHANNELS))
+    selected=[ch for ch in CHANNELS if ch in selected]
+    if classification not in ("Produção","Teste"): classification="Teste"
+    if not selected: return jsonify(error="Selecione pelo menos um canal para a amostra."),400
+    if not all((name,typ,line,operator,rvp_code)):
+        return jsonify(error="Informe nome, tipo de interruptor, linha, operador e código RVP."),400
     with LOCK,db_session() as c:
         if current_test(c):
             return jsonify(error="Já existe um ensaio em andamento ou pausado."),409
         now=time.time()
-        cur=c.execute("INSERT INTO tests(name,switch_type,product_line,started_at,status) VALUES(?,?,?,?, 'running')",(name,typ,line,now))
-        c.executemany("INSERT INTO channel_state(test_id,channel) VALUES(?,?)",[(cur.lastrowid,ch) for ch in CHANNELS])
+        cur=c.execute("INSERT INTO tests(name,switch_type,product_line,started_at,status,operator,classification,reference_type,reference_code,rvp_code,notes,phase,initial_approved) VALUES(?,?,?,?, 'running',?,?,?,?,?,?, 'initial',0)",(name,typ,line,now,operator,classification,reference_type,reference_code,rvp_code,notes))
+        c.executemany("INSERT INTO channel_state(test_id,channel,active) VALUES(?,?,?)",[(cur.lastrowid,ch,1 if ch in selected else 0) for ch in CHANNELS])
         c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(cur.lastrowid,"started",now,"dashboard"))
         return jsonify(ok=True)
+
+@app.post("/api/test/approve-initial")
+def approve_initial():
+    with LOCK,db_session() as c:
+        t=current_test(c)
+        if not t or t["status"]!="running" or t["phase"]!="initial":
+            return jsonify(error="A etapa inicial não está em execução."),409
+        selected=c.execute("SELECT channel,cycles FROM channel_state WHERE test_id=? AND active=1",(t["id"],)).fetchall()
+        if not selected or any(int(row["cycles"])<100 for row in selected):
+            return jsonify(error="Cada canal ativo precisa atingir 100 ciclos antes da aprovação."),409
+        now=time.time()
+        c.execute("UPDATE tests SET phase='durability',initial_approved=1 WHERE id=?",(t["id"],))
+        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"initial_approved",now,"dashboard"))
+        return jsonify(ok=True,phase="durability",target_cycles=20000)
+
+@app.post("/api/test/advance-thermal")
+def advance_thermal():
+    with LOCK,db_session() as c:
+        t=current_test(c)
+        if not t or t["status"]!="running" or t["phase"]!="durability":
+            return jsonify(error="A durabilidade precisa estar em execução."),409
+        active_channels=[r["channel"] for r in c.execute("SELECT channel FROM channel_state WHERE test_id=? AND active=1",(t["id"],)).fetchall()]
+        if not active_channels or any(c.execute("SELECT cycles FROM channel_state WHERE test_id=? AND channel=?",(t["id"],ch)).fetchone()["cycles"]<20000 for ch in active_channels):
+            return jsonify(error="Todos os canais ativos precisam atingir 20.000 ciclos."),409
+        c.execute("UPDATE tests SET phase='thermal' WHERE id=?",(t["id"],))
+        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"thermal_started",time.time(),"dashboard"))
+        return jsonify(ok=True,phase="thermal")
+
+@app.post("/api/test/thermal")
+def thermal():
+    p=request.get_json(silent=True) or {}
+    try:
+        channel=str(p.get("channel","")).strip()
+        terminal=str(p.get("terminal","")).strip()
+        amps=float(p.get("current_a",0)); ambient=float(p["ambient_c"]); terminal_c=float(p["terminal_c"])
+        rise=terminal_c-ambient
+    except (KeyError,TypeError,ValueError):
+        return jsonify(error="Informe canal, temperatura ambiente e temperatura do terminal válidas."),400
+    if channel not in CHANNELS or not all(math.isfinite(x) for x in (amps,ambient,terminal_c)) or amps<0:
+        return jsonify(error="Dados térmicos inválidos."),400
+    approved=rise<=45
+    with LOCK,db_session() as c:
+        t=current_test(c)
+        if not t or t["phase"]!="thermal":
+            return jsonify(error="O ensaio precisa estar na etapa térmica."),409
+        c.execute("INSERT INTO thermal_records(test_id,channel,terminal,current_a,ambient_c,terminal_c,rise_c,approved,notes,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?)",(t["id"],channel,terminal,amps,ambient,terminal_c,rise,int(approved),str(p.get("notes",""))[:1000],time.time()))
+    return jsonify(ok=True,approved=approved,rise_c=round(rise,2),limit_c=45)
 
 @app.post("/api/test/pause")
 def pause():
