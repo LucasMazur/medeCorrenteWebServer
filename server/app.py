@@ -60,6 +60,7 @@ def init():
             event TEXT NOT NULL,occurred_at REAL NOT NULL,
             source TEXT NOT NULL DEFAULT 'dashboard'
         );
+        CREATE TABLE IF NOT EXISTS current_samples(id INTEGER PRIMARY KEY,test_id INTEGER NOT NULL REFERENCES tests(id),channel TEXT NOT NULL,current_a REAL NOT NULL,recorded_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS thermal_records(
             id INTEGER PRIMARY KEY,test_id INTEGER NOT NULL REFERENCES tests(id),
             channel TEXT NOT NULL,terminal TEXT NOT NULL DEFAULT '', current_a REAL NOT NULL DEFAULT 0,
@@ -127,12 +128,12 @@ def state():
 @app.post("/api/test/start")
 def start():
     p=request.get_json(silent=True) or {}
-    name=str(p.get("name","")).strip()
+    name=str(p.get("reference_code","")).strip() or str(p.get("rvp_code","")).strip()
     typ=str(p.get("switch_type","")).strip()
     line=str(p.get("product_line","")).strip()
     operator=str(p.get("operator","")).strip()
     classification=str(p.get("classification","Teste")).strip()
-    reference_type=str(p.get("reference_type","")).strip()
+    reference_type=""
     reference_code=str(p.get("reference_code","")).strip()
     rvp_code=str(p.get("rvp_code","")).strip()
     notes=str(p.get("notes","")).strip()
@@ -140,8 +141,8 @@ def start():
     selected=[ch for ch in CHANNELS if ch in selected]
     if classification not in ("Produção","Teste"): classification="Teste"
     if not selected: return jsonify(error="Selecione pelo menos um canal para a amostra."),400
-    if not all((name,typ,line,operator,rvp_code)):
-        return jsonify(error="Informe nome, tipo de interruptor, linha, operador e código RVP."),400
+    if not all((typ,line,operator,rvp_code,reference_code)):
+        return jsonify(error="Informe tipo, linha, operador, código RVP e código da referência."),400
     with LOCK,db_session() as c:
         if current_test(c):
             return jsonify(error="Já existe um ensaio em andamento ou pausado."),409
@@ -175,7 +176,9 @@ def advance_thermal():
         if not active_channels or any(c.execute("SELECT cycles FROM channel_state WHERE test_id=? AND channel=?",(t["id"],ch)).fetchone()["cycles"]<20000 for ch in active_channels):
             return jsonify(error="Todos os canais ativos precisam atingir 20.000 ciclos."),409
         c.execute("UPDATE tests SET phase='thermal' WHERE id=?",(t["id"],))
-        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"thermal_started",time.time(),"dashboard"))
+        now=time.time()
+        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"durability_approved",now,"dashboard"))
+        c.execute("INSERT INTO execution_events(test_id,event,occurred_at,source) VALUES(?,?,?,?)",(t["id"],"thermal_started",now,"dashboard"))
         return jsonify(ok=True,phase="thermal")
 
 @app.post("/api/test/thermal")
@@ -283,6 +286,7 @@ def telemetry():
             elif new<old["cycles"]:
                 last=None
             c.execute("UPDATE channel_state SET cycles=?,current_a=?,last_event_at=? WHERE test_id=? AND channel=?",(new,amps,last,t["id"],ch))
+            c.execute("INSERT INTO current_samples(test_id,channel,current_a,recorded_at) VALUES(?,?,?,?)",(t["id"],ch,amps,now))
         return jsonify(ok=True)
 
 @app.get("/api/tests")
@@ -291,14 +295,18 @@ def history():
         rows=c.execute("SELECT * FROM tests ORDER BY id DESC LIMIT 100").fetchall()
         out=[]
         for t in rows:
-            states=c.execute("SELECT channel,cycles FROM channel_state WHERE test_id=?",(t["id"],)).fetchall()
+            states=c.execute("SELECT channel,cycles,active FROM channel_state WHERE test_id=?",(t["id"],)).fetchall()
             channel_results={}
             for row in states:
                 avg,limit,n=stats(c,t["id"],row["channel"])
-                channel_results[row["channel"]]={"cycles":row["cycles"],"average_interval_s":avg}
+                current_avg=c.execute("SELECT AVG(current_a) FROM current_samples WHERE test_id=? AND channel=?",(t["id"],row["channel"])).fetchone()[0]
+                channel_results[row["channel"]]={"active":bool(row["active"]),"cycles":row["cycles"],"average_interval_s":avg,"average_current_a":float(current_avg) if current_avg is not None else None}
+            events=[r["event"] for r in c.execute("SELECT event FROM execution_events WHERE test_id=? ORDER BY id",(t["id"],)).fetchall()]
+            thermal=c.execute("SELECT channel,terminal,current_a,ambient_c,terminal_c,rise_c,approved FROM thermal_records WHERE test_id=? ORDER BY id",(t["id"],)).fetchall()
+            thermal_summary=[{"channel":r["channel"],"terminal":r["terminal"],"current_a":r["current_a"],"ambient_c":r["ambient_c"],"terminal_c":r["terminal_c"],"rise_c":r["rise_c"],"approved":bool(r["approved"])} for r in thermal]
             end=t["ended_at"] or (t["paused_at"] if t["status"]=="paused" and t["paused_at"] else time.time())
             duration=max(0,end-t["started_at"]-float(t["paused_seconds"] or 0))
-            out.append({"id":t["id"],"name":t["name"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"started_at":datetime.fromtimestamp(t["started_at"]).astimezone().isoformat(timespec="seconds"),"duration_seconds":duration,"channels":channel_results})
+            out.append({"id":t["id"],"rvp_code":t["rvp_code"],"reference_code":t["reference_code"],"operator":t["operator"],"classification":t["classification"],"switch_type":t["switch_type"],"product_line":t["product_line"],"status":t["status"],"phase":t["phase"],"started_at":datetime.fromtimestamp(t["started_at"]).astimezone().isoformat(timespec="seconds"),"duration_seconds":duration,"channels":channel_results,"initial_result":"100 ciclos indutivo: "+("APROVADO" if "initial_approved" in events else "PENDENTE"),"durability_result":"20.000 ciclos resistivo: "+("APROVADO" if "durability_approved" in events else "PENDENTE"),"thermal_results":thermal_summary})
         return jsonify(out)
 
 init()
